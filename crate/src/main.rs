@@ -20,13 +20,13 @@ use std::process;
 use std::sync::Arc;
 use std::thread;
 fn usage() -> ! {
-    eprintln!("mounter — mount remote SSH directories via SMB2-over-SFTP");
+    eprintln!("mounter: mount remote SSH directories via SMB2-over-SFTP");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  mounter mount [user@]host:[path] <mountpoint> [opts]  Mount and serve");
     eprintln!("  mounter [user@]host:[path] [opts]                     Start SMB server only");
-    eprintln!("  mounter unmount <name|path|all>                        Unmount cleanly");
-    eprintln!("  mounter list                                           Show active mounts");
+    eprintln!("  mounter unmount <name|path|all>                       Unmount cleanly");
+    eprintln!("  mounter list                                          Show active mounts");
     eprintln!();
     eprintln!("Options:");
     eprintln!("  -p PORT         SSH port (default: 22)");

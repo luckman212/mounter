@@ -85,7 +85,7 @@ pub(crate) fn serve<S: Read + Write>(
 
         // Check for SMB1 negotiate (macOS sends \xFF SMB first)
         if smb2::is_smb1_negotiate(&msg) {
-            log::info!("Received SMB1 negotiate — responding with SMB2 upgrade");
+            log::info!("Received SMB1 negotiate, responding with SMB2 upgrade");
             let response = smb2::build_smb1_to_smb2_negotiate_response();
             if let Err(e) = stream.write_all(&response) {
                 log::debug!("Write error: {e}");
