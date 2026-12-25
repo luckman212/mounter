@@ -85,7 +85,9 @@ pub fn to_utf16le(s: &str) -> Vec<u8> {
 /// Decode a UTF-16LE string from SMB wire format.
 pub fn from_utf16le(data: &[u8]) -> String {
     let chars: Vec<u16> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&chars)

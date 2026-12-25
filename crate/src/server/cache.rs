@@ -83,10 +83,16 @@ impl AttrCache {
 
     pub fn insert_dir_entries(&mut self, parent: &str, entries: &[DirEntry]) {
         for e in entries {
-            let child = format!("{parent}/{}", e.name);
+            let child = format!("{}/{}", parent.trim_end_matches('/'), e.name);
             let is_dir = e.attrs.perm & 0o40000 != 0;
             self.insert(child, e.attrs.clone(), is_dir);
         }
+    }
+}
+
+impl Default for AttrCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -139,5 +145,11 @@ impl DirCache {
     pub fn evict_expired(&mut self) {
         let now = Instant::now();
         self.dirs.retain(|_, c| c.expires > now);
+    }
+}
+
+impl Default for DirCache {
+    fn default() -> Self {
+        Self::new()
     }
 }

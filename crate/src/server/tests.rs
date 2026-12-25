@@ -381,3 +381,456 @@ fn make_test_session() -> SmbSession {
         "mounter-test".into(),
     )
 }
+
+use crate::smb2::*;
+
+fn request(s: &mut SmbSession, command: u16, body: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0; 64];
+    frame[..4].copy_from_slice(SMB2_MAGIC);
+    frame[4..6].copy_from_slice(&64u16.to_le_bytes());
+    frame[12..14].copy_from_slice(&command.to_le_bytes());
+    frame[36..40].copy_from_slice(&s.tree_id.to_le_bytes());
+    frame[40..48].copy_from_slice(&s.session_id.to_le_bytes());
+    frame.extend_from_slice(body);
+    s.handle_message(&frame)
+}
+
+fn status(s: &mut SmbSession, cmd: u16, body: &[u8]) -> u32 {
+    read_u32_le(&request(s, cmd, body), 12)
+}
+
+fn setup(kind: u32, name: &str) -> Vec<u8> {
+    let name = to_utf16le(name);
+    let mut token = vec![0; 64];
+    token[..8].copy_from_slice(b"NTLMSSP\0");
+    token[8..12].copy_from_slice(&kind.to_le_bytes());
+    token[36..38].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    token[40..44].copy_from_slice(&64u32.to_le_bytes());
+    token.extend(name);
+    let mut body = vec![0; 24];
+    body[12..14].copy_from_slice(&88u16.to_le_bytes());
+    body[14..16].copy_from_slice(&(token.len() as u16).to_le_bytes());
+    body.extend(token);
+    body
+}
+
+fn tree(name: &str) -> Vec<u8> {
+    let path = to_utf16le(&format!(r"\\localhost\{name}"));
+    let mut body = vec![0; 8];
+    body[4..6].copy_from_slice(&72u16.to_le_bytes());
+    body[6..8].copy_from_slice(&(path.len() as u16).to_le_bytes());
+    body.extend(path);
+    body
+}
+
+#[test]
+fn file_operations_require_login_and_share_until_logoff() {
+    let mut s = make_test_session();
+    assert_eq!(
+        status(&mut s, SMB2_TREE_CONNECT, &tree("test")),
+        STATUS_ACCESS_DENIED
+    );
+    assert_eq!(status(&mut s, SMB2_CREATE, &[]), STATUS_ACCESS_DENIED);
+    assert_eq!(
+        status(&mut s, SMB2_SESSION_SETUP, &setup(3, "mounter-test")),
+        STATUS_LOGON_FAILURE
+    );
+    assert_eq!(
+        status(&mut s, SMB2_SESSION_SETUP, &setup(1, "")),
+        STATUS_MORE_PROCESSING
+    );
+    assert_eq!(
+        status(&mut s, SMB2_SESSION_SETUP, &setup(3, "wrong")),
+        STATUS_LOGON_FAILURE
+    );
+    assert_eq!(
+        status(&mut s, SMB2_SESSION_SETUP, &setup(1, "")),
+        STATUS_MORE_PROCESSING
+    );
+    assert_eq!(
+        status(&mut s, SMB2_SESSION_SETUP, &setup(3, "mounter-test")),
+        STATUS_SUCCESS
+    );
+    assert_eq!(
+        status(&mut s, SMB2_TREE_CONNECT, &tree("other")),
+        STATUS_BAD_NETWORK_NAME
+    );
+    assert_eq!(status(&mut s, SMB2_CREATE, &[]), STATUS_ACCESS_DENIED);
+    assert_eq!(
+        status(&mut s, SMB2_TREE_CONNECT, &tree("test")),
+        STATUS_SUCCESS
+    );
+    assert_eq!(status(&mut s, SMB2_CREATE, &[]), STATUS_INVALID_PARAMETER);
+    assert_eq!(status(&mut s, SMB2_LOGOFF, &[]), STATUS_SUCCESS);
+    assert_eq!(status(&mut s, SMB2_CREATE, &[]), STATUS_ACCESS_DENIED);
+}
+
+fn create_body(name: &str, disposition: u32) -> Vec<u8> {
+    let mut body = vec![0; 56];
+    let bytes = to_utf16le(name);
+    body[36..40].copy_from_slice(&disposition.to_le_bytes());
+    body[44..46].copy_from_slice(&120u16.to_le_bytes());
+    body[46..48].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+    body.extend(bytes);
+    body
+}
+
+#[test]
+fn read_only_refuses_destructive_create() {
+    let mut s = make_test_session();
+    s.authenticated = true;
+    s.disk_connected = true;
+    s.read_only = true;
+    for disposition in [FILE_OVERWRITE, FILE_CREATE, FILE_OVERWRITE_IF] {
+        assert_eq!(
+            status(&mut s, SMB2_CREATE, &create_body("file", disposition)),
+            STATUS_ACCESS_DENIED
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_round_trip() {
+    let (_cleanup, mut s) = local_session("roundtrip");
+    let dir = &_cleanup.0;
+    let file = dir.join("test");
+    let payload: Vec<u8> = (0..3 * 1024 * 1024 + 41).map(|v| (v % 251) as u8).collect();
+    assert_eq!(
+        status(&mut s, SMB2_CREATE, &create_body("test", FILE_CREATE)),
+        STATUS_SUCCESS
+    );
+    let fid = s.last_create_handle.to_le_bytes();
+    let mut io = vec![0; 48];
+    io[2..4].copy_from_slice(&112u16.to_le_bytes());
+    io[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    io[16..24].copy_from_slice(&fid);
+    let mut write = io.clone();
+    write.extend(&payload);
+    assert_eq!(status(&mut s, SMB2_WRITE, &write), STATUS_SUCCESS);
+    let mut simple = vec![0; 24];
+    simple[8..16].copy_from_slice(&fid);
+    assert_eq!(status(&mut s, SMB2_FLUSH, &simple), STATUS_SUCCESS);
+    let reply = request(&mut s, SMB2_READ, &io);
+    assert_eq!(read_u32_le(&reply, 12), STATUS_SUCCESS);
+    assert_eq!(reply.len(), 84 + payload.len());
+    assert!(reply[84..] == payload);
+    let mut info = vec![0; 72];
+    info[2] = SMB2_0_INFO_FILE;
+    info[3] = FILE_BASIC_INFORMATION;
+    info[4..8].copy_from_slice(&40u32.to_le_bytes());
+    info[8..10].copy_from_slice(&96u16.to_le_bytes());
+    info[16..24].copy_from_slice(&fid);
+    info[48..56].copy_from_slice(&unix_to_filetime(1700000000).to_le_bytes());
+    assert_eq!(status(&mut s, SMB2_SET_INFO, &info), STATUS_SUCCESS);
+    assert!(std::fs::read(&file).unwrap() == payload);
+    info[3] = FILE_END_OF_FILE_INFORMATION;
+    info[4..8].copy_from_slice(&8u32.to_le_bytes());
+    info[32..40].copy_from_slice(&37u64.to_le_bytes());
+    s.read_only = true;
+    assert_eq!(status(&mut s, SMB2_SET_INFO, &info), STATUS_ACCESS_DENIED);
+    assert_eq!(status(&mut s, SMB2_WRITE, &write), STATUS_ACCESS_DENIED);
+    s.read_only = false;
+    assert_eq!(status(&mut s, SMB2_SET_INFO, &info), STATUS_SUCCESS);
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 37);
+    assert_eq!(status(&mut s, SMB2_CLOSE, &simple), STATUS_SUCCESS);
+    std::os::unix::fs::symlink(&file, dir.join("alias")).unwrap();
+    assert_eq!(
+        status(
+            &mut s,
+            SMB2_CREATE,
+            &create_body("alias", FILE_OVERWRITE_IF)
+        ),
+        STATUS_ACCESS_DENIED
+    );
+    assert_eq!(std::fs::metadata(file).unwrap().len(), 37);
+}
+
+fn watch_session() -> (SmbSession, u64) {
+    let mut s = make_test_session();
+    s.authenticated = true;
+    s.disk_connected = true;
+    let fid = open_root(&mut s);
+    (s, fid)
+}
+
+fn watch_frame(s: &SmbSession, fid: u64, id: u64, filter: u32, limit: u32) -> Vec<u8> {
+    let mut f = vec![0; 96];
+    f[..4].copy_from_slice(SMB2_MAGIC);
+    f[4..6].copy_from_slice(&64u16.to_le_bytes());
+    f[12..14].copy_from_slice(&SMB2_CHANGE_NOTIFY.to_le_bytes());
+    f[24..32].copy_from_slice(&id.to_le_bytes());
+    f[36..40].copy_from_slice(&s.tree_id.to_le_bytes());
+    f[40..48].copy_from_slice(&s.session_id.to_le_bytes());
+    f[64..66].copy_from_slice(&32u16.to_le_bytes());
+    f[68..72].copy_from_slice(&limit.to_le_bytes());
+    f[72..80].copy_from_slice(&fid.to_le_bytes());
+    f[80..88].copy_from_slice(&fid.to_le_bytes());
+    f[88..92].copy_from_slice(&filter.to_le_bytes());
+    f
+}
+
+#[test]
+fn notify_requires_valid_directory_access_and_both_file_ids() {
+    let (mut s, fid) = watch_session();
+    let mut f = watch_frame(&s, fid, 17, 1, 4096);
+    assert_eq!(
+        read_u32_le(&s.handle_message(&f[..95]), 12),
+        STATUS_INVALID_PARAMETER
+    );
+    f[80] ^= 1;
+    assert_eq!(read_u32_le(&s.handle_message(&f), 12), STATUS_FILE_CLOSED);
+    f[80] ^= 1;
+    s.handles.get_mut(&fid).unwrap().is_dir = false;
+    assert_eq!(
+        read_u32_le(&s.handle_message(&f), 12),
+        STATUS_INVALID_PARAMETER
+    );
+    let h = s.handles.get_mut(&fid).unwrap();
+    h.is_dir = true;
+    h.can_list = false;
+    assert_eq!(read_u32_le(&s.handle_message(&f), 12), STATUS_ACCESS_DENIED);
+    assert!(!s.watching());
+}
+
+#[test]
+fn cancel_and_close_complete_exactly_once() {
+    for by_async_id in [true, false] {
+        let (mut s, fid) = watch_session();
+        let mut f = watch_frame(&s, fid, 91, 1, 1024);
+        let pending = s.handle_message(&f);
+        assert_eq!(read_u32_le(&pending, 12), STATUS_PENDING);
+        assert_eq!(read_u32_le(&pending, 20), 3);
+        let async_id = read_u64_le(&pending, 36);
+        assert_ne!(async_id, 0);
+        assert_eq!(
+            read_u32_le(&s.handle_message(&f), 12),
+            STATUS_INVALID_PARAMETER
+        );
+        let second = watch_frame(&s, fid, 92, 1, 1024);
+        assert_eq!(read_u32_le(&s.handle_message(&second), 12), STATUS_PENDING);
+        f[12..14].copy_from_slice(&SMB2_CANCEL.to_le_bytes());
+        f[64..66].copy_from_slice(&4u16.to_le_bytes());
+        if by_async_id {
+            f[16] = 2;
+            f[32..40].copy_from_slice(&async_id.to_le_bytes());
+        }
+        for _ in 0..2 {
+            assert!(s.handle_message(&f[..68]).is_empty());
+        }
+        let mut close = vec![0; 24];
+        close[8..16].copy_from_slice(&fid.to_le_bytes());
+        assert_eq!(status(&mut s, SMB2_CLOSE, &close), STATUS_SUCCESS);
+        let replies = s.poll_notifications();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(read_u32_le(&replies[0], 12), STATUS_CANCELLED);
+        assert_eq!(read_u64_le(&replies[0], 36), async_id);
+        assert_eq!(read_u16_le(&replies[0], 18), 0);
+        assert_eq!(read_u32_le(&replies[1], 12), STATUS_NOTIFY_CLEANUP);
+        assert_eq!(read_u64_le(&replies[1], 28), 92);
+        assert!(s.poll_notifications().is_empty());
+        assert!(!s.watching());
+    }
+}
+
+#[test]
+fn watch_limit_and_disconnect_release_pending_requests() {
+    for cmd in [SMB2_TREE_DISCONNECT, SMB2_LOGOFF] {
+        let (mut s, fid) = watch_session();
+        for id in 1..=65 {
+            let frame = watch_frame(&s, fid, id, 0, 1);
+            let expected = if id > 64 {
+                STATUS_INSUFFICIENT_RESOURCES
+            } else {
+                STATUS_PENDING
+            };
+            assert_eq!(read_u32_le(&s.handle_message(&frame), 12), expected);
+        }
+        assert_eq!(status(&mut s, cmd, &[]), STATUS_SUCCESS);
+        assert_eq!(s.poll_notifications().len(), 64);
+        assert!(!s.watching());
+    }
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_notify() {
+    let (_cleanup, mut s) = local_session("notify");
+    let dir = &_cleanup.0;
+    let fid = open_root(&mut s);
+    s.read_only = true;
+    let root = s.root_path.clone();
+    let f = watch_frame(&s, fid, 100, 1, 1024);
+    let pending = s.handle_message(&f);
+    assert_eq!(read_u32_le(&pending, 12), STATUS_PENDING);
+    let small = watch_frame(&s, fid, 101, 1, 0);
+    assert_eq!(read_u32_le(&s.handle_message(&small), 12), STATUS_PENDING);
+    let mut recursive = watch_frame(&s, fid, 102, 1, 1024);
+    recursive[66] = 1;
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    assert_eq!(
+        read_u32_le(&s.handle_message(&recursive), 12),
+        STATUS_PENDING
+    );
+    let start = Instant::now();
+    while !s.notifications.baselines_ready() {
+        assert!(s.poll_notifications().is_empty());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let file = format!("{root}/résumé.txt");
+    s.cache.insert_negative(file.clone());
+    s.dir_cache.insert(root.clone(), vec![]);
+    s.handles.get_mut(&fid).unwrap().dir_entries = s.dir_cache.get(&root);
+    std::fs::write(dir.join("sub/nested"), b"x").unwrap();
+    std::fs::write(&file, b"hello").unwrap();
+    let mut replies = Vec::new();
+    while replies.len() < 3 {
+        assert_eq!(status(&mut s, SMB2_ECHO, &[4, 0, 0, 0]), STATUS_SUCCESS);
+        replies.extend(s.poll_notifications());
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    replies.sort_by_key(|r| read_u64_le(r, 28));
+    let r = &replies[0];
+    assert_eq!(read_u32_le(r, 12), STATUS_SUCCESS);
+    assert_eq!(read_u64_le(r, 36), read_u64_le(&pending, 36));
+    assert_eq!(read_u32_le(r, 80), 1);
+    assert_eq!(from_utf16le(&r[88..]), "résumé.txt");
+    assert_eq!(read_u32_le(&replies[1], 12), STATUS_NOTIFY_ENUM_DIR);
+    let nested = to_utf16le(r"sub\nested");
+    assert!(replies[2].windows(nested.len()).any(|w| w == nested));
+    assert!(!s.watching());
+    assert!(!s.cache.is_negative(&file));
+    assert!(s.dir_cache.get(&root).is_none());
+    assert!(s.handles[&fid].dir_entries.is_none());
+    assert_eq!(s.stat_cached(&file).unwrap().0.size, 5);
+}
+
+fn open_root(s: &mut SmbSession) -> u64 {
+    s.cache
+        .insert(s.root_path.clone(), test_attr(0, 0o040755), true);
+    let mut open = create_body("", FILE_OPEN);
+    open[24..28].copy_from_slice(&FILE_LIST_DIRECTORY.to_le_bytes());
+    assert_eq!(status(s, SMB2_CREATE, &open), STATUS_SUCCESS);
+    s.last_create_handle
+}
+
+struct Cleanup(std::path::PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn local_session(test: &str) -> (Cleanup, SmbSession) {
+    let exe = [
+        "/usr/libexec/sftp-server",
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).is_file())
+    .unwrap();
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("mounter-{test}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let cleanup = Cleanup(dir.clone());
+    let mut s = make_test_session();
+    s.root_path = dir.to_str().unwrap().to_owned();
+    s.sftp = Arc::new(ReconnectingSftp::local_server(exe));
+    s.authenticated = true;
+    s.disk_connected = true;
+    (cleanup, s)
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_idle_delivery_and_fragmented_input() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    let (dir, mut s) = local_session("idle");
+    let fid = open_root(&mut s);
+    s.dir_cache.insert(s.root_path.clone(), vec![]);
+    let frame = watch_frame(&s, fid, 44, 1, 2048);
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(6)))
+        .unwrap();
+    let worker =
+        std::thread::spawn(move || crate::client::serve(server, s, UnixStream::set_read_timeout));
+    let prefix = (frame.len() as u32).to_be_bytes();
+    client.write_all(&prefix[..1]).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    client.write_all(&prefix[1..]).unwrap();
+    client.write_all(&frame).unwrap();
+    let pending = read_message(&mut client).unwrap();
+    assert_eq!(read_u32_le(&pending, 8), STATUS_PENDING);
+    std::fs::write(dir.0.join("idle"), b"hello").unwrap();
+    // No further client traffic should be needed to deliver this frame.
+    let response = read_message(&mut client).unwrap();
+    assert_eq!(read_u32_le(&response, 8), STATUS_SUCCESS);
+    assert_eq!(read_u64_le(&response, 32), read_u64_le(&pending, 32));
+    assert_eq!(from_utf16le(&response[84..]), "idle");
+    drop(client);
+    worker.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_watch_while_data_session_busy() {
+    let (_dir, mut s) = local_session("busy");
+    let fid = open_root(&mut s);
+    let frame = watch_frame(&s, fid, 51, 1, 1024);
+    let backend = s.sftp.clone();
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, done) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || backend.hold_for_test(entered, done));
+    wait.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(read_u32_le(&s.handle_message(&frame), 12), STATUS_PENDING);
+    let start = Instant::now();
+    while !s.notifications.baselines_ready() {
+        assert!(s.poll_notifications().is_empty());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    release.send(()).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn disabled_watch_and_cross_session_cache_refresh() {
+    let (mut s, fid) = watch_session();
+    s.notify_enabled = false;
+    let frame = watch_frame(&s, fid, 123, 1, 4096);
+    assert_eq!(
+        read_u32_le(&s.handle_message(&frame), 12),
+        STATUS_NOT_SUPPORTED
+    );
+    assert!(!s.watching());
+    s.cache.insert_negative("/home/user/file".into());
+    s.sftp
+        .change_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(status(&mut s, SMB2_ECHO, &[4, 0, 0, 0]), STATUS_SUCCESS);
+    assert!(!s.cache.is_negative("/home/user/file"));
+}
+
+#[test]
+fn repeated_watch_cancellation_leaves_no_pending_state() {
+    let (mut s, fid) = watch_session();
+    for id in 1..=10_000 {
+        let mut f = watch_frame(&s, fid, id, 1, 4096);
+        let pending = s.handle_message(&f);
+        assert_eq!(read_u32_le(&pending, 12), STATUS_PENDING);
+        f[12..14].copy_from_slice(&SMB2_CANCEL.to_le_bytes());
+        f[64..66].copy_from_slice(&4u16.to_le_bytes());
+        assert!(s.handle_message(&f[..68]).is_empty());
+        let replies = s.poll_notifications();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(read_u64_le(&replies[0], 28), id);
+        assert_eq!(read_u32_le(&replies[0], 12), STATUS_CANCELLED);
+        assert!(!s.watching());
+    }
+}

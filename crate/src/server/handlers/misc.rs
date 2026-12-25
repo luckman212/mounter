@@ -4,17 +4,26 @@ use super::super::session::SmbSession;
 use crate::smb2::*;
 
 impl SmbSession {
-    pub(crate) fn handle_flush(&mut self, hdr: &Smb2Header, out: &mut Vec<u8>) {
-        let mut resp = Vec::with_capacity(4);
-        resp.extend_from_slice(&4u16.to_le_bytes());
-        resp.extend_from_slice(&0u16.to_le_bytes());
-        hdr.write_response(STATUS_SUCCESS, &resp, out);
-    }
-
-    // ── LOCK ────────────────────────────────────────────────────────
-
-    pub(crate) fn handle_lock(&mut self, hdr: &Smb2Header, out: &mut Vec<u8>) {
-        // MS-SMB2 2.2.26 LOCK Response: StructureSize=4, Reserved=0
+    pub(crate) fn handle_flush(&mut self, hdr: &Smb2Header, body: &[u8], out: &mut Vec<u8>) {
+        if body.len() < 24 {
+            self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+            return;
+        }
+        let fid = self.resolve_fid(read_u64_le(body, 8));
+        let Some(handle) = self.handles.get(&fid) else {
+            self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+            return;
+        };
+        if let Some(file) = &handle.write_handle
+            && let Err(err) = self.sftp.fsync(file)
+        {
+            let status = match err {
+                crate::sftp::SftpError::Status(8, _) => STATUS_NOT_SUPPORTED,
+                _ => STATUS_IO_DEVICE_ERROR,
+            };
+            self.error_response(hdr, status, out);
+            return;
+        }
         let mut resp = Vec::with_capacity(4);
         resp.extend_from_slice(&4u16.to_le_bytes());
         resp.extend_from_slice(&0u16.to_le_bytes());
@@ -37,7 +46,7 @@ impl SmbSession {
         const FSCTL_PIPE_TRANSACT: u32 = 0x0011C017;
 
         if ctl_code == FSCTL_PIPE_TRANSACT {
-            let is_pipe = self.handles.get(&fid).map_or(false, |h| h.is_pipe);
+            let is_pipe = self.handles.get(&fid).is_some_and(|h| h.is_pipe);
             if !is_pipe {
                 log::debug!("IOCTL PIPE_TRANSACT: fid={fid} not a pipe handle");
                 self.error_response(hdr, STATUS_INVALID_PARAMETER, out);

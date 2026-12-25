@@ -13,7 +13,7 @@ impl SmbSession {
         body: &[u8],
         out: &mut Vec<u8>,
     ) {
-        if body.len() < 24 {
+        if body.len() < 32 {
             self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
             return;
         }
@@ -23,22 +23,16 @@ impl SmbSession {
         let restart = flags & 0x01 != 0; // RESTART_SCANS
 
         // Parse search pattern (MS-SMB2 2.2.33)
-        let name_offset = if body.len() >= 26 {
-            read_u16_le(body, 24) as usize
-        } else {
-            0
-        };
-        let name_length = if body.len() >= 28 {
-            read_u16_le(body, 26) as usize
-        } else {
-            0
-        };
+        let name_offset = read_u16_le(body, 24) as usize;
+        let name_length = read_u16_le(body, 26) as usize;
+        let limit = read_u32_le(body, 28).min(MAX_SMB_IO) as usize;
         let pattern = if name_length > 0 {
             let name_start = name_offset.saturating_sub(SMB2_HEADER_SIZE);
-            if name_start + name_length <= body.len() {
+            if name_start >= 32 && name_length % 2 == 0 && name_start + name_length <= body.len() {
                 from_utf16le(&body[name_start..name_start + name_length])
             } else {
-                "*".to_string()
+                self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+                return;
             }
         } else {
             "*".to_string()
@@ -91,13 +85,13 @@ impl SmbSession {
         };
 
         // Fake Spotlight-inhibitor files so macOS skips volume indexing
-        let fake_entry;
-        if is_spotlight_inhibitor(&pattern) {
+
+        let fake_entry = if is_spotlight_inhibitor(&pattern) {
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as u32;
-            fake_entry = Some(DirEntry {
+            Some(DirEntry {
                 name: pattern.clone(),
                 attrs: FileAttr {
                     size: 0,
@@ -107,10 +101,10 @@ impl SmbSession {
                     atime: now_secs,
                     mtime: now_secs,
                 },
-            });
+            })
         } else {
-            fake_entry = None;
-        }
+            None
+        };
 
         // Filter entries by search pattern
         let is_wildcard = pattern == "*";
@@ -138,7 +132,7 @@ impl SmbSession {
         let mut dir_data = Vec::with_capacity(if single_entry {
             256
         } else {
-            filtered.len() * 128
+            (filtered.len() * 128).min(limit)
         });
         let max_entries = if single_entry { 1 } else { usize::MAX };
         let mut count = 0;
@@ -148,12 +142,19 @@ impl SmbSession {
             if count >= max_entries {
                 break;
             }
+            let name_bytes = to_utf16le(&entry.name);
+            if dir_data.len().next_multiple_of(8) + 104 + name_bytes.len() > limit {
+                if count == 0 {
+                    self.error_response(hdr, STATUS_BUFFER_TOO_SMALL, out);
+                    return;
+                }
+                break;
+            }
             if is_wildcard {
                 handle.dir_offset += 1;
             }
             count += 1;
 
-            let name_bytes = to_utf16le(&entry.name);
             let is_dir = entry.attrs.perm & 0o40000 != 0;
             let ft_create = unix_to_filetime(entry.attrs.mtime as u64);
             let ft_access = unix_to_filetime(entry.attrs.atime as u64);
@@ -403,7 +404,7 @@ impl SmbSession {
     // ── SET_INFO ────────────────────────────────────────────────────
 
     pub(crate) fn handle_set_info(&mut self, hdr: &Smb2Header, body: &[u8], out: &mut Vec<u8>) {
-        if body.len() < 24 {
+        if body.len() < 32 {
             self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
             return;
         }
@@ -420,23 +421,32 @@ impl SmbSession {
                 return;
             }
         };
+        if self.read_only || handle.is_pipe || handle.path == self.root_path {
+            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+            return;
+        }
+        if buf_offset < SMB2_HEADER_SIZE + 32 || buf_length == 0 {
+            self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+            return;
+        }
         let path = handle.path.clone();
 
         let data_start = buf_offset.saturating_sub(SMB2_HEADER_SIZE);
         let info_data = if data_start + buf_length <= body.len() {
             &body[data_start..data_start + buf_length]
         } else {
-            &[]
+            self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+            return;
         };
 
         match (info_type, file_info_class) {
             (SMB2_0_INFO_FILE, FILE_RENAME_INFORMATION) => {
-                if info_data.len() < 24 {
+                if info_data.len() < 22 {
                     self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
                     return;
                 }
                 let name_len = read_u32_le(info_data, 16) as usize;
-                if 20 + name_len > info_data.len() {
+                if name_len == 0 || name_len % 2 != 0 || 20 + name_len > info_data.len() {
                     self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
                     return;
                 }
@@ -449,13 +459,22 @@ impl SmbSession {
                     }
                 };
 
+                if new_path == self.root_path {
+                    self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                    return;
+                }
                 match self.sftp.rename(&path, &new_path) {
                     Ok(()) => {
                         self.invalidate_path(&path);
                         self.invalidate_path(&new_path);
-                        // Update handle path
-                        if let Some(h) = self.handles.get_mut(&fid) {
-                            h.path = new_path;
+                        self.notifications.renamed(&path, &new_path);
+                        let prefix = format!("{path}/");
+                        for h in self.handles.values_mut() {
+                            if h.path == path {
+                                h.path.clone_from(&new_path);
+                            } else if let Some(suffix) = h.path.strip_prefix(&prefix) {
+                                h.path = format!("{new_path}/{suffix}");
+                            }
                         }
                     }
                     Err(_) => {
@@ -483,25 +502,55 @@ impl SmbSession {
                 }
             }
             (SMB2_0_INFO_FILE, FILE_BASIC_INFORMATION) => {
-                // Set timestamps/attributes — best effort via SFTP setstat
-                if info_data.len() >= 36 {
-                    if let Ok((mut attr, _)) = self.stat_cached(&path) {
-                        let new_atime = read_u64_le(info_data, 8);
-                        let new_mtime = read_u64_le(info_data, 16);
-                        if new_atime != 0 {
-                            attr.atime = filetime_to_unix(new_atime) as u32;
+                if info_data.len() < 36 {
+                    self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+                    return;
+                }
+                let atime = read_u64_le(info_data, 8);
+                let mtime = read_u64_le(info_data, 16);
+                let changed = |v| v != 0 && v != u64::MAX;
+                if changed(atime) || changed(mtime) {
+                    let Ok(attr) = self.sftp.lstat(&path) else {
+                        self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                        return;
+                    };
+                    let convert = |v, old| {
+                        if changed(v) {
+                            u32::try_from(filetime_to_unix(v)).unwrap_or(u32::MAX)
+                        } else {
+                            old
                         }
-                        if new_mtime != 0 {
-                            attr.mtime = filetime_to_unix(new_mtime) as u32;
-                        }
-                        let _ = self.sftp.setstat(&path, &attr);
-                        self.invalidate_path(&path);
+                    };
+                    let result = self.sftp.set_times(
+                        &path,
+                        convert(atime, attr.atime),
+                        convert(mtime, attr.mtime),
+                    );
+                    self.invalidate_path(&path);
+                    if result.is_err() {
+                        self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                        return;
                     }
                 }
             }
+            (SMB2_0_INFO_FILE, FILE_END_OF_FILE_INFORMATION) => {
+                if handle.is_dir
+                    || info_data.len() != 8
+                    || read_u64_le(info_data, 0) > i64::MAX as u64
+                {
+                    self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+                    return;
+                }
+                let result = self.sftp.set_size(&path, read_u64_le(info_data, 0));
+                self.invalidate_path(&path);
+                if result.is_err() {
+                    self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                    return;
+                }
+            }
             _ => {
-                log::debug!("SET_INFO: unsupported type={info_type} class={file_info_class}");
-                // Return success anyway — macOS sends many SET_INFO we can ignore
+                self.error_response(hdr, STATUS_NOT_SUPPORTED, out);
+                return;
             }
         }
 

@@ -34,9 +34,9 @@ impl SmbSession {
             0x0f, 0x10,
         ]);
         resp.extend_from_slice(&7u32.to_le_bytes()); // Capabilities: DFS | LEASING | LARGE_MTU
-        resp.extend_from_slice(&(8 * 1024 * 1024u32).to_le_bytes()); // MaxTransactSize: 8 MB
-        resp.extend_from_slice(&(8 * 1024 * 1024u32).to_le_bytes()); // MaxReadSize: 8 MB
-        resp.extend_from_slice(&(8 * 1024 * 1024u32).to_le_bytes()); // MaxWriteSize: 8 MB
+        resp.extend_from_slice(&MAX_SMB_IO.to_le_bytes()); // MaxTransactSize: 8 MB
+        resp.extend_from_slice(&MAX_SMB_IO.to_le_bytes()); // MaxReadSize: 8 MB
+        resp.extend_from_slice(&MAX_SMB_IO.to_le_bytes()); // MaxWriteSize: 8 MB
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -62,8 +62,8 @@ impl SmbSession {
         body: &[u8],
         out: &mut Vec<u8>,
     ) {
-        self.auth_phase += 1;
-        log::info!("SESSION_SETUP phase {}", self.auth_phase);
+        let challenged = self.challenged;
+        self.reset_login();
 
         // Extract client's security buffer (SPNEGO wrapping NTLMSSP)
         // MS-SMB2 2.2.5: SecurityBufferOffset at body[12], Length at body[14]
@@ -94,19 +94,13 @@ impl SmbSession {
         );
 
         if ntlmssp_type == Some(1) {
+            self.challenged = true;
             // Phase 1: extract client's NTLMSSP flags, build matching challenge
 
             // Find client's negotiate flags
-            let client_flags = sec_data
-                .windows(12)
-                .find(|w| w.starts_with(b"NTLMSSP\0"))
-                .and_then(|w| {
-                    if w.len() >= 16 {
-                        Some(u32::from_le_bytes([w[12], w[13], w[14], w[15]]))
-                    } else {
-                        None
-                    }
-                })
+            let client_flags = ntlmssp
+                .filter(|m| m.len() >= 16)
+                .map(|m| read_u32_le(m, 12))
                 .unwrap_or(0xe2088233);
 
             // Build NTLMSSP_CHALLENGE with TargetInfo (required by Linux CIFS).
@@ -160,7 +154,17 @@ impl SmbSession {
             challenge.extend_from_slice(&target_name_offset.to_le_bytes()); // 16
             challenge.extend_from_slice(&server_flags.to_le_bytes()); // 20: NegotiateFlags
             // ServerChallenge (8 bytes)
-            challenge.extend_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]); // 24
+            use std::io::Read;
+            let mut nonce = [0u8; 8];
+            if std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut nonce))
+                .is_err()
+            {
+                self.challenged = false;
+                self.error_response(hdr, STATUS_LOGON_FAILURE, out);
+                return;
+            }
+            challenge.extend_from_slice(&nonce);
             challenge.extend_from_slice(&[0u8; 8]); // 32: Reserved
             // TargetInfo fields
             challenge.extend_from_slice(&(target_info.len() as u16).to_le_bytes()); // 40
@@ -192,7 +196,9 @@ impl SmbSession {
             log::info!("Sent NTLMSSP challenge in SPNEGO ({} bytes)", spnego.len());
             // Dump the SPNEGO for debugging
             log::debug!("SPNEGO challenge hex: {}", hex_dump(&spnego, 128));
-        } else if ntlmssp_type == Some(3)
+        } else if challenged
+            && hdr.session_id == self.session_id
+            && ntlmssp_type == Some(3)
             && ntlmssp
                 .and_then(ntlmssp_auth_username)
                 .is_some_and(|user| user == self.smb_user)
@@ -211,21 +217,17 @@ impl SmbSession {
             let mut full_hdr = hdr.clone();
             full_hdr.session_id = self.session_id;
             full_hdr.write_response(STATUS_SUCCESS, &resp, out);
-            log::info!(
-                "Session accepted for generated SMB user (phase {})",
-                self.auth_phase
-            );
-            self.auth_phase = 0;
+            self.authenticated = true;
         } else {
             log::warn!("SESSION_SETUP rejected unauthenticated SMB client");
             self.error_response(hdr, STATUS_LOGON_FAILURE, out);
-            self.auth_phase = 0;
         }
     }
 
     // ── LOGOFF ──────────────────────────────────────────────────────
 
     pub(crate) fn handle_logoff(&mut self, hdr: &Smb2Header, out: &mut Vec<u8>) {
+        self.reset_login();
         let mut resp = Vec::with_capacity(4);
         resp.extend_from_slice(&4u16.to_le_bytes()); // StructureSize
         resp.extend_from_slice(&0u16.to_le_bytes()); // Reserved
@@ -236,17 +238,25 @@ impl SmbSession {
 
     pub(crate) fn handle_tree_connect(&mut self, hdr: &Smb2Header, body: &[u8], out: &mut Vec<u8>) {
         // Parse the share path from the request (\\server\share in UTF-16LE)
-        let mut is_ipc = false;
-        if body.len() >= 8 {
-            let path_offset = read_u16_le(body, 4) as usize;
-            let path_length = read_u16_le(body, 6) as usize;
-            let path_start = path_offset.saturating_sub(SMB2_HEADER_SIZE);
-            if path_start + path_length <= body.len() {
-                let path = from_utf16le(&body[path_start..path_start + path_length]);
-                is_ipc = path.to_ascii_uppercase().ends_with("\\IPC$");
+        let share = (|| {
+            if body.len() < 8 {
+                return None;
             }
+            let start = (read_u16_le(body, 4) as usize).checked_sub(SMB2_HEADER_SIZE)?;
+            let len = read_u16_le(body, 6) as usize;
+            if start < 8 || len % 2 != 0 {
+                return None;
+            }
+            let path = from_utf16le(body.get(start..start + len)?);
+            let (_, name) = path.strip_prefix(r"\\")?.split_once('\\')?;
+            Some(name.to_owned())
+        })()
+        .unwrap_or_default();
+        let is_ipc = share.eq_ignore_ascii_case("IPC$");
+        if share.is_empty() || (!is_ipc && !share.eq_ignore_ascii_case(&self.share_name)) {
+            self.error_response(hdr, STATUS_BAD_NETWORK_NAME, out);
+            return;
         }
-
         let (share_type, tid) = if is_ipc {
             let tid = self.next_tree_id;
             self.next_tree_id += 1;
@@ -254,6 +264,7 @@ impl SmbSession {
             log::debug!("Tree connected: IPC$ (tid={tid})");
             (0x02u8, tid) // ShareType: PIPE
         } else {
+            self.disk_connected = true;
             log::debug!("Tree connected: share={}", self.share_name);
             (0x01u8, self.tree_id) // ShareType: DISK
         };
@@ -264,7 +275,12 @@ impl SmbSession {
         resp.push(0); // Reserved
         resp.extend_from_slice(&0x0000_0030u32.to_le_bytes()); // ShareFlags
         resp.extend_from_slice(&0u32.to_le_bytes()); // Capabilities
-        resp.extend_from_slice(&0x001F01FFu32.to_le_bytes()); // MaximalAccess
+        let access: u32 = if self.read_only && !is_ipc {
+            0x001200a9
+        } else {
+            0x001f01ff
+        };
+        resp.extend_from_slice(&access.to_le_bytes()); // MaximalAccess
 
         let mut full_hdr = hdr.clone();
         full_hdr.tree_id = tid;
@@ -274,6 +290,25 @@ impl SmbSession {
     // ── TREE_DISCONNECT ─────────────────────────────────────────────
 
     pub(crate) fn handle_tree_disconnect(&mut self, hdr: &Smb2Header, out: &mut Vec<u8>) {
+        let ipc = Some(hdr.tree_id) == self.ipc_tree_id;
+        if ipc {
+            self.ipc_tree_id = None;
+        } else {
+            self.notifications.close(None);
+            self.disk_connected = false;
+        }
+        self.handles.retain(|_, h| {
+            if h.is_pipe != ipc {
+                return true;
+            }
+            for file in [h.read_handle.as_ref(), h.write_handle.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let _ = self.sftp.close(file);
+            }
+            false
+        });
         let mut resp = Vec::with_capacity(4);
         resp.extend_from_slice(&4u16.to_le_bytes());
         resp.extend_from_slice(&0u16.to_le_bytes());
@@ -299,7 +334,7 @@ fn ntlmssp_auth_username(ntlmssp: &[u8]) -> Option<String> {
     }
     let len = read_u16_le(ntlmssp, 36) as usize;
     let off = read_u32_le(ntlmssp, 40) as usize;
-    if len == 0 || off.checked_add(len)? > ntlmssp.len() {
+    if len == 0 || len % 2 != 0 || off.checked_add(len)? > ntlmssp.len() {
         return None;
     }
     Some(from_utf16le(&ntlmssp[off..off + len]))

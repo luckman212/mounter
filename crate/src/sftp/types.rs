@@ -4,7 +4,7 @@ use std::io;
 
 // ── Types ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAttr {
     pub size: u64,
     pub uid: u32,
@@ -27,7 +27,7 @@ impl Default for FileAttr {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
     pub attrs: FileAttr,

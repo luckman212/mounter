@@ -42,10 +42,20 @@ impl SftpSession {
         accept_new_host_key: bool,
     ) -> SftpResult<Self> {
         let ssh_args = build_ssh_args(host, port, user, identity, accept_new_host_key)?;
-        let (our_sock, child_sock) = UnixStream::pair()?;
-
         let mut cmd = Command::new("ssh");
         cmd.args(&ssh_args);
+        Self::start(cmd)
+    }
+
+    pub(crate) fn start(cmd: Command) -> SftpResult<Self> {
+        Self::start_with_timeout(cmd, 60)
+    }
+    pub(super) fn start_with_timeout(mut cmd: Command, seconds: u64) -> SftpResult<Self> {
+        let (our_sock, child_sock) = UnixStream::pair()?;
+
+        let timeout = Some(std::time::Duration::from_secs(seconds));
+        our_sock.set_read_timeout(timeout)?;
+        our_sock.set_write_timeout(timeout)?;
 
         let stdin_fd: OwnedFd = child_sock.try_clone()?.into();
         let stdout_fd: OwnedFd = child_sock.into();
@@ -53,12 +63,9 @@ impl SftpSession {
             .stdout(Stdio::from(stdout_fd))
             .stderr(Stdio::inherit());
 
-        let child = cmd.spawn().map_err(|e| {
-            SftpError::Io(io::Error::new(
-                io::ErrorKind::Other,
-                format!("ssh spawn: {e}"),
-            ))
-        })?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| SftpError::Io(io::Error::other(format!("ssh spawn: {e}"))))?;
 
         let reader = our_sock.try_clone()?;
         let writer = our_sock;
@@ -187,7 +194,7 @@ impl SftpSession {
 
     // ── SFTP init ────────────────────────────────────────────────────
 
-    fn sftp_init(&self) -> SftpResult<()> {
+    pub(super) fn sftp_init(&self) -> SftpResult<()> {
         let mut buf = Buf::new();
         buf.put_u32(SFTP_PROTO_VERSION);
         self.send_no_id(SSH_FXP_INIT, &buf.0)?;
@@ -198,7 +205,12 @@ impl SftpSession {
                 "expected VERSION, got {ptype}"
             )));
         }
-        let version = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        let version = Reader::new(&data).get_u32()?;
+        if version != SFTP_PROTO_VERSION {
+            return Err(SftpError::Protocol(format!(
+                "unsupported SFTP version {version}"
+            )));
+        }
         log::info!("SFTP server version: {version}");
         Ok(())
     }
@@ -252,15 +264,33 @@ impl SftpSession {
         Reader::new(&data[4..]).get_attrs()
     }
 
-    pub fn setstat(&self, path: &str, attrs: &FileAttr) -> SftpResult<()> {
+    pub fn set_times(&self, path: &str, atime: u32, mtime: u32) -> SftpResult<()> {
         let mut buf = Buf::new();
         buf.put_str(path);
-        buf.put_attrs(attrs);
+        buf.put_times(atime, mtime);
+        let (t, data) = self.request(SSH_FXP_SETSTAT, &buf.0)?;
+        self.check_status(t, &data)
+    }
+
+    pub fn set_size(&self, path: &str, size: u64) -> SftpResult<()> {
+        let mut buf = Buf::new();
+        buf.put_str(path);
+        buf.put_u32(SSH_FILEXFER_ATTR_SIZE);
+        buf.put_u64(size);
         let (t, data) = self.request(SSH_FXP_SETSTAT, &buf.0)?;
         self.check_status(t, &data)
     }
 
     pub fn readdir(&self, path: &str) -> SftpResult<Vec<DirEntry>> {
+        self.readdir_checked(path, || Ok(()), usize::MAX)
+    }
+
+    pub(super) fn readdir_checked(
+        &self,
+        path: &str,
+        check: impl Fn() -> SftpResult<()>,
+        limit: usize,
+    ) -> SftpResult<Vec<DirEntry>> {
         // Open directory (1 round-trip)
         let mut buf = Buf::new();
         buf.put_str(path);
@@ -281,6 +311,7 @@ impl SftpSession {
         let result = (|| {
             let mut entries = Vec::new();
             loop {
+                check()?;
                 let mut rbuf = Buf::new();
                 rbuf.put_bytes(&handle);
                 let (t, data) = self.request(SSH_FXP_READDIR, &rbuf.0)?;
@@ -299,11 +330,23 @@ impl SftpSession {
 
                 let mut r = Reader::new(&data[4..]);
                 let count = r.get_u32()?;
+                if count == 0 {
+                    return Err(SftpError::Protocol("empty READDIR batch".into()));
+                }
                 for _ in 0..count {
                     let name = r.get_string()?;
                     let _longname = r.get_string()?;
                     let attrs = r.get_attrs()?;
+                    if name.is_empty()
+                        || name.contains(['/', '\\'])
+                        || name.chars().any(char::is_control)
+                    {
+                        continue;
+                    }
                     if name != "." && name != ".." {
+                        if entries.len() >= limit || (limit != usize::MAX && name.len() > 1024) {
+                            return Err(SftpError::Status(8, "watch exceeds entry limit".into()));
+                        }
                         entries.push(DirEntry { name, attrs });
                     }
                 }
@@ -348,6 +391,14 @@ impl SftpSession {
         self.check_status(t, &data)
     }
 
+    pub fn fsync(&self, handle: &[u8]) -> SftpResult<()> {
+        let mut buf = Buf::new();
+        buf.put_str("fsync@openssh.com");
+        buf.put_bytes(handle);
+        let (t, data) = self.request(SSH_FXP_EXTENDED, &buf.0)?;
+        self.check_status(t, &data)
+    }
+
     pub fn close(&self, handle: &[u8]) -> SftpResult<()> {
         self.close_handle(handle)
     }
@@ -358,6 +409,9 @@ impl SftpSession {
             requested_len: u32,
         }
 
+        if offset.checked_add(len as u64).is_none() {
+            return Err(SftpError::Protocol("invalid read range".into()));
+        }
         let total = len as u64;
         if total <= MAX_READ_SIZE as u64 {
             return self.read_single(handle, offset, len);
@@ -422,7 +476,6 @@ impl SftpSession {
                 }
             }
 
-            let mut restart = false;
             for request in &pending {
                 let Some((t, data)) = responses.remove(&request.id) else {
                     return Err(SftpError::Protocol(
@@ -444,6 +497,9 @@ impl SftpSession {
                 }
 
                 let chunk = Reader::new(&data[4..]).get_bytes()?;
+                if chunk.len() > request.requested_len as usize {
+                    return Err(SftpError::Protocol("oversized read".into()));
+                }
                 if chunk.is_empty() {
                     return Ok(result);
                 }
@@ -457,16 +513,12 @@ impl SftpSession {
                     // chunk at this offset, so discard those responses and retry
                     // from the first unread byte with a server-proven chunk size.
                     chunk_size = chunk_size.min(chunk.len() as u32);
-                    restart = true;
+
                     break;
                 }
                 if remaining == 0 {
                     return Ok(result);
                 }
-            }
-
-            if !restart {
-                break;
             }
         }
 
@@ -493,17 +545,28 @@ impl SftpSession {
         if t != SSH_FXP_DATA {
             return Err(SftpError::Protocol(format!("expected DATA, got {t}")));
         }
-        Reader::new(&data[4..]).get_bytes()
+        let data = Reader::new(&data[4..]).get_bytes()?;
+        if data.len() > len as usize {
+            return Err(SftpError::Protocol("oversized read".into()));
+        }
+        Ok(data)
     }
 
     pub fn write(&self, handle: &[u8], offset: u64, data: &[u8]) -> SftpResult<()> {
-        let mut buf = Buf::with_capacity(data.len() + 32);
-        buf.put_bytes(handle);
-        buf.put_u64(offset);
-        buf.put_bytes(data);
-
-        let (t, resp) = self.request(SSH_FXP_WRITE, &buf.0)?;
-        self.check_status(t, &resp)
+        if offset.checked_add(data.len() as u64).is_none() {
+            return Err(SftpError::Protocol("invalid write range".into()));
+        }
+        let mut pos = offset;
+        for chunk in data.chunks(MAX_WRITE_SIZE as usize) {
+            let mut buf = Buf::with_capacity(chunk.len() + 32);
+            buf.put_bytes(handle);
+            buf.put_u64(pos);
+            buf.put_bytes(chunk);
+            let (t, resp) = self.request(SSH_FXP_WRITE, &buf.0)?;
+            self.check_status(t, &resp)?;
+            pos += chunk.len() as u64;
+        }
+        Ok(())
     }
 
     pub fn mkdir(&self, path: &str, mode: u32) -> SftpResult<()> {
@@ -587,6 +650,7 @@ pub(crate) fn build_ssh_args(
     let mut args = vec![
         "-oServerAliveInterval=15".to_string(),
         "-oServerAliveCountMax=3".to_string(),
+        "-oConnectTimeout=15".to_string(),
         "-oBatchMode=yes".to_string(),
     ];
     if accept_new_host_key {
@@ -616,10 +680,10 @@ pub(crate) fn validate_ssh_target(user: Option<&str>, host: &str) -> SftpResult<
     if host.is_empty() || host.starts_with('-') || has_control_char(host) {
         return Err(SftpError::Protocol("invalid SSH host".into()));
     }
-    if let Some(user) = user {
-        if user.is_empty() || user.starts_with('-') || has_control_char(user) {
-            return Err(SftpError::Protocol("invalid SSH user".into()));
-        }
+    if let Some(user) = user
+        && (user.is_empty() || user.starts_with('-') || has_control_char(user))
+    {
+        return Err(SftpError::Protocol("invalid SSH user".into()));
     }
     Ok(())
 }
@@ -630,11 +694,11 @@ fn has_control_char(value: &str) -> bool {
 
 impl Drop for SftpSession {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self._child.lock() {
-            if let Some(ref mut child) = *guard {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Ok(mut guard) = self._child.lock()
+            && let Some(ref mut child) = *guard
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

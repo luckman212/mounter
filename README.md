@@ -7,16 +7,25 @@ Works on macOS and Linux.
 ## Install
 
 ```bash
-cargo install mounter
+cargo install --locked --path ./crate
 ```
 
 ## Quick start
 
 ```bash
-mounter mount user@server:/path ~/mnt/server
+mounter mount user@server:/path ~/mnt/server --read-only
+mounter list
+mounter unmount ~/mnt/server
 ```
 
-That's it. Press Ctrl-C to stop.
+On macOS the mount runs in the background. Use an empty mount directory.
+For diagnostics add `--foreground` and unmount from a second terminal.
+Omit `--read-only` to enable writes. If unmount fails, close open files
+and try again. The server stays up while the mount is busy.
+
+Linux uses GIO, which selects its own mount location. The list and unmount
+commands parse macOS smbfs output. Use the desktop file manager to eject
+GIO volumes.
 
 ## Commands
 
@@ -33,6 +42,10 @@ Options:
   -i IDENTITY     SSH identity file
   -n NAME         Share name (default: host)
   --smb-port PORT Local SMB port (default: auto)
+  --read-only     Reject remote writes and metadata changes
+  --no-notify     Disable background directory polling
+  -f, --foreground  Keep the server in the foreground
+  --accept-new-host-key  Allow SSH to trust a new host key on first use
 ```
 
 ## How it works
@@ -45,27 +58,64 @@ A single Rust binary that speaks SMB2 to your OS and SFTP v3 to the remote.
 It spawns `ssh -s sftp` as a subprocess — existing SSH keys, config, and
 agent just work. No kernel extensions, no privileged containers.
 
-## Performance
+## Finder directory notifications
 
-Benchmarked against raw `ssh cat` on the same connection:
+SMB2 CHANGE_NOTIFY is enabled by default, including on read-only mounts.
+The first watch starts a separate SSH/SFTP session shared by all watches
+on this mount. The server must allow a second SFTP session. The polling
+connection closes after 15 seconds without scan requests. To turn this off,
+unmount and remount with `--no-notify`.
 
-| Operation | Time |
-|-----------|------|
-| `ls -la` (45 files, cold) | 103 ms |
-| `ls -la` (45 files, warm) | 5 ms |
-| `stat` single file | 5 ms |
-| 108 MB sequential read | 91% of SSH throughput |
+While a client has an outstanding watch, the bridge compares directory
+listings about two seconds after each completed scan. A busy server or
+several watched directories can increase that delay. The bridge sends a
+one-shot response, clears affected caches and waits for the client to rearm.
+The local SMB connection handles cancellation, close and logoff without
+waiting for the polling transport. A failed scan can retry once after a
+transport error. A persistent failure ends the request.
 
-Key optimizations:
-- **Session-level directory cache** — macOS sends hundreds of per-file
-  QUERY_DIRECTORY lookups for `ls -la`; all served from a 15s TTL cache
-  after one SFTP readdir.
-- **Pipelined SFTP reads** — large reads send multiple 256KB requests
-  in parallel to saturate the SSH pipe.
-- **Read caching** — each SFTP response is cached so small
-  resource-fork probes don't trigger extra round-trips.
-- **Negative caching** — Apple metadata files (.DS_Store, ._*, etc.)
-  that never exist on Linux are cached as absent for 60s.
+- Name, type, size, timestamp, mode and ownership differences can be observed.
+  Renames appear as a removal and an addition. SFTP v3 lacks a reliable file
+  identity, change journal and subsecond timestamps. Short-lived changes,
+  same-size edits within a second and changes before the first baseline can
+  be missed. Do not use this for audit or synchronization.
+- Each SMB connection allows 64 pending requests across 16 directory/scope
+  combinations. A recursive scan visits at most 64 directories, including
+  its root. Scans are limited to 16,384 entries and 2 MiB of relative path
+  data. Over-limit requests can fail while normal file access continues.
+  Recursive scans skip symbolic links.
+- Watch scans have a 20-second result deadline and use a bounded queue.
+  Foreground SFTP still has its own timeouts and can stall during outages.
+
+### Pre-deployment checks on macOS
+
+Use a disposable share with a read-only pilot mount. In Finder, leave a
+directory open and use a separate SSH session to create, append to, rename
+and delete files there, allowing several seconds between changes. Check
+that Finder refreshes without navigating away. Repeat with two windows,
+a large directory, and after sleep/wake and a VPN interruption. Verify that
+ordinary reads, closing windows and unmounting remain responsive. Test
+writable workflows separately with backups before enabling them for users.
+
+## Safety and limitations
+
+- Use a trusted single-user machine. The unsigned SMB listener binds to
+  `127.0.0.1`. It checks a random username during session setup, but anyone
+  who sees that username in process arguments or mount information may
+  be able to use the share. Never forward the port.
+- Prefer a dedicated, restricted SFTP account. The bridge checks canonical
+  parent paths and rejects symlinks on open. A remote path can still change
+  between checks and use. Enforce isolation and read-only access on the
+  server when required.
+- Start with disposable files. Open handles may fail after an SSH drop.
+  Reopen the file and verify its contents before retrying. A failed write
+  may already have changed part of the file. The bridge does not replay it.
+- Byte-range locks are unsupported. Flush of a written handle requires
+  `fsync@openssh.com`. Avoid databases and concurrent editing. Directory
+  and attribute caches can lag external changes. Free space is estimated
+  using fixed values. Some macOS metadata names are filtered.
+- Share names accept ASCII letters, digits, dots, hyphens and underscores.
+  Use `-n` to override the default name.
 
 ## Requirements
 
@@ -76,7 +126,9 @@ Key optimizations:
 
 ```bash
 cd crate
-cargo test          # 54 unit tests
+cargo test --locked
+# Optional integration test with the local OpenSSH sftp-server executable
+cargo test --locked --lib local_openssh -- --ignored
 cargo bench         # criterion benchmarks for hot paths
 ```
 

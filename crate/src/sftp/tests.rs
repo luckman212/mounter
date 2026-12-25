@@ -258,3 +258,37 @@ fn large_read_handles_short_chunks_without_skipping_bytes() {
         .unwrap();
     assert_eq!(data, expected);
 }
+
+#[test]
+fn timestamp_update_only_encodes_times() {
+    let mut buf = Buf::new();
+    buf.put_times(123, 456);
+    let mut r = Reader::new(&buf.0);
+    assert_eq!(r.get_u32().unwrap(), SSH_FILEXFER_ATTR_ACMODTIME);
+    assert_eq!(r.get_u32().unwrap(), 123);
+    assert_eq!(r.get_u32().unwrap(), 456);
+    assert_eq!(r.remaining(), 0);
+}
+
+#[test]
+fn write_propagates_failure_of_later_chunk() {
+    let session = session_with_packets(&[status_packet(1, SSH_FX_OK), status_packet(2, 4)]);
+    assert!(
+        session
+            .write(b"file", 0, &vec![1; MAX_WRITE_SIZE as usize + 1])
+            .is_err()
+    );
+}
+
+#[test]
+fn read_continues_after_first_full_pipeline() {
+    let chunk = vec![1; MAX_READ_SIZE as usize];
+    let mut packets: Vec<_> = (1..=READ_PIPELINE as u32)
+        .map(|id| data_packet(id, &chunk))
+        .collect();
+    packets.push(data_packet(READ_PIPELINE as u32 + 1, b"tail"));
+    let session = session_with_packets(&packets);
+    let size = READ_PIPELINE * chunk.len();
+    let data = session.read(b"file", 0, size as u32 + 4).unwrap();
+    assert_eq!(&data[size..], b"tail");
+}

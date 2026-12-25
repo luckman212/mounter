@@ -14,9 +14,8 @@ pub fn wrap_ntlmssp_in_spnego(ntlmssp: &[u8]) -> Vec<u8> {
 
     let neg_token_resp_inner = [neg_result, supported_mech, resp_token].concat();
     let neg_token_resp = asn1_sequence(&neg_token_resp_inner);
-    let neg_token_targ = asn1_context(1, &neg_token_resp);
 
-    neg_token_targ
+    asn1_context(1, &neg_token_resp)
 }
 
 /// Final SPNEGO accept-complete token.

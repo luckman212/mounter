@@ -5,11 +5,8 @@
 //! No Docker, no FUSE, no kernel extensions, no sudo.
 
 mod cli;
-mod client;
 mod daemon;
-mod server;
-mod sftp;
-mod smb2;
+use mounter::{client, sftp};
 
 use cli::{cmd_list, cmd_unmount, generate_smb_user, mount_cmd_hint, parse_remote, spawn_mount};
 use client::handle_client;
@@ -35,6 +32,8 @@ fn usage() -> ! {
     eprintln!("  -n NAME         Share name (default: host)");
     eprintln!("  --smb-port PORT Local SMB port (default: auto)");
     eprintln!("  --accept-new-host-key  Allow SSH to trust a new host key on first use");
+    eprintln!("  --no-notify    Disable background directory polling");
+    eprintln!("  --read-only    Reject changes to remote files");
     eprintln!("  -f, --foreground  Run in foreground (default: daemonize after mount)");
     process::exit(1);
 }
@@ -56,6 +55,9 @@ fn main() {
         .filter(|a| a.as_str() != "-f" && a.as_str() != "--foreground")
         .cloned()
         .collect();
+    if args.len() < 2 {
+        usage();
+    }
     let is_daemon_child = env::var(DAEMON_MARKER_ENV).is_ok();
 
     // Daemonize the "mount" subcommand by default unless -f is given
@@ -118,6 +120,8 @@ fn main() {
     let mut identity: Option<String> = None;
     let mut share_name: Option<String> = None;
     let mut smb_port: u16 = 0; // 0 = auto-assign
+    let mut read_only = false;
+    let mut notify = true;
     let mut accept_new_host_key = false;
 
     let mut i = opt_start;
@@ -141,11 +145,11 @@ fn main() {
             }
             "-i" => {
                 i += 1;
-                identity = args.get(i).cloned();
+                identity = Some(args.get(i).unwrap_or_else(|| usage()).clone());
             }
             "-n" => {
                 i += 1;
-                share_name = args.get(i).cloned();
+                share_name = Some(args.get(i).unwrap_or_else(|| usage()).clone());
             }
             "--smb-port" => {
                 i += 1;
@@ -163,6 +167,8 @@ fn main() {
                     }
                 };
             }
+            "--no-notify" => notify = false,
+            "--read-only" => read_only = true,
             "--accept-new-host-key" => {
                 accept_new_host_key = true;
             }
@@ -178,6 +184,18 @@ fn main() {
     // Parse remote spec
     let (user, host, remote_path) = parse_remote(remote);
     let name = share_name.unwrap_or_else(|| host.clone());
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        eprintln!(
+            "Use -n with a share name containing only letters, digits, dots, underscores or hyphens."
+        );
+        process::exit(1);
+    }
     let smb_user = generate_smb_user();
 
     // Connect via SFTP
@@ -215,6 +233,14 @@ fn main() {
         }
     };
 
+    if !root.starts_with('/')
+        || !sftp
+            .lstat(&root)
+            .is_ok_and(|a| a.perm & 0o170000 == 0o040000)
+    {
+        eprintln!("Remote root must be an accessible directory: {root}");
+        process::exit(1);
+    }
     log::info!("Remote root: {root}");
 
     // Start SMB2 server
@@ -230,8 +256,10 @@ fn main() {
     log::info!("SMB server listening on 127.0.0.1:{local_port}");
 
     if let Some(ref mp) = mount_point {
-        spawn_mount(local_port, &name, mp, &smb_user);
-        println!("Press Ctrl-C to stop. Clean up with: mounter unmount {name}");
+        spawn_mount(local_port, &name, mp, &smb_user, is_daemon_child);
+        if !is_daemon_child {
+            println!("Unmount with: mounter unmount {name}");
+        }
     } else {
         println!("Mount with:");
         println!("  {}", mount_cmd_hint(local_port, &name, &smb_user));
@@ -241,11 +269,20 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                // Each worker owns exactly one strong reference to this client.
+                if Arc::strong_count(&sftp) > 16 {
+                    log::warn!("Too many SMB connections");
+                    continue;
+                }
                 let sftp = Arc::clone(&sftp);
                 let root = root.clone();
                 let name = name.clone();
                 let smb_user = smb_user.clone();
-                thread::spawn(move || handle_client(stream, sftp, root, name, smb_user));
+                if let Err(e) = thread::Builder::new().spawn(move || {
+                    handle_client(stream, sftp, root, name, smb_user, read_only, notify)
+                }) {
+                    log::warn!("Cannot start SMB worker: {e}");
+                }
             }
             Err(e) => log::warn!("Accept error: {e}"),
         }

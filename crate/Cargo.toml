@@ -5,7 +5,6 @@ edition = "2024"
 description = "Mount remote SSH directories via SMB2-over-SFTP. No FUSE, no Docker, no sudo."
 license = "Apache-2.0"
 repository = "https://github.com/nitingupta910/mounter"
-homepage = "https://github.com/nitingupta910/mounter"
 keywords = ["ssh", "sftp", "smb", "mount", "sshfs"]
 categories = ["filesystem", "network-programming", "command-line-utilities"]
 readme = "../README.md"

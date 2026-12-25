@@ -2,7 +2,6 @@
 
 use std::io::Read;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn is_macos() -> bool {
     cfg!(target_os = "macos")
@@ -10,17 +9,12 @@ fn is_macos() -> bool {
 
 pub(crate) fn generate_smb_user() -> String {
     let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
+    std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
-        let fallback = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            ^ std::process::id() as u128;
-        bytes = fallback.to_le_bytes();
-    }
+        .unwrap_or_else(|e| {
+            eprintln!("Cannot generate SMB user: {e}");
+            std::process::exit(1);
+        });
 
     let mut token = String::with_capacity(40);
     token.push_str("mounter-");
@@ -41,8 +35,13 @@ pub(crate) fn mount_cmd_hint(port: u16, name: &str, smb_user: &str) -> String {
 
 /// Spawn the mount command in the background (non-blocking).
 /// The mount will complete once the SMB server starts accepting connections.
-pub fn spawn_mount(port: u16, name: &str, mount_point: &str, smb_user: &str) {
-    let _ = std::fs::create_dir_all(mount_point);
+pub fn spawn_mount(port: u16, name: &str, mount_point: &str, smb_user: &str, daemon: bool) {
+    if is_macos()
+        && let Err(e) = std::fs::create_dir_all(mount_point)
+    {
+        eprintln!("Cannot create mount directory: {e}");
+        std::process::exit(1);
+    }
 
     let mp = mount_point.to_string();
     let name = name.to_string();
@@ -51,6 +50,7 @@ pub fn spawn_mount(port: u16, name: &str, mount_point: &str, smb_user: &str) {
         let ok = if is_macos() {
             Command::new("mount_smbfs")
                 .args([&format!("//{smb_user}:@localhost:{port}/{name}"), &mp])
+                .stdout(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
@@ -61,18 +61,22 @@ pub fn spawn_mount(port: u16, name: &str, mount_point: &str, smb_user: &str) {
                     "mount",
                     &format!("smb://{smb_user}@127.0.0.1:{port}/{name}"),
                 ])
+                .stdout(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
         };
 
         if ok {
-            eprintln!("Mounted at {mp}");
+            if daemon {
+                log::set_max_level(log::LevelFilter::Off);
+                println!("READY");
+            } else {
+                eprintln!("Mounted at {mp}");
+            }
         } else {
-            eprintln!(
-                "Mount failed. Try manually:\n  {}",
-                mount_cmd_hint(port, &name, &smb_user)
-            );
+            eprintln!("Mount failed for {mp}");
+            std::process::exit(1);
         }
     });
 }
@@ -86,61 +90,51 @@ struct MountInfo {
     path: String,  // mount point, e.g. /Users/x/mnt/myserver
 }
 
-/// Parse `mount` output to find our SMB mounts.
-/// Supports both old format (guest@localhost:PORT/SHARE) and
-/// new format (guest@SHARE:PORT/SHARE).
-fn find_smb_mounts() -> Vec<MountInfo> {
-    let output = match Command::new("mount").output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => return vec![],
-    };
-    let mut mounts = Vec::new();
-    for line in output.lines() {
-        if !line.contains("smbfs") && !line.contains("smb") {
-            continue;
-        }
-        let parts: Vec<&str> = line.splitn(4, ' ').collect();
-        if parts.len() < 4 || parts[1] != "on" {
-            continue;
-        }
-        let source = parts[0];
-        let path = parts[2];
-        // Parse source: //guest:@HOST:PORT/SHARE
-        // where HOST is either "localhost" (old) or the share name (new)
-        if let Some(rest) = source.strip_prefix("//") {
-            // rest = "guest:@HOST:PORT/SHARE"
-            if let Some(at) = rest.find('@') {
-                let after_at = &rest[at + 1..];
-                // after_at = "HOST:PORT/SHARE"
-                if let Some(colon) = after_at.find(':') {
-                    let host = &after_at[..colon];
-                    let after_colon = &after_at[colon + 1..];
-                    if let Some(slash) = after_colon.find('/') {
-                        let port: u16 = after_colon[..slash].parse().unwrap_or(0);
-                        let share = &after_colon[slash + 1..];
-                        // Accept: host is "localhost", "SHARE.localhost", or "SHARE"
-                        let is_ours = host == "localhost"
-                            || host == share
-                            || host.strip_suffix(".localhost").is_some_and(|h| h == share);
-                        if port > 0 && is_ours {
-                            mounts.push(MountInfo {
-                                share: share.to_string(),
-                                port,
-                                path: path.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+/// Match only shares mounted with this application's generated username.
+fn parse_mount(line: &str) -> Option<MountInfo> {
+    let (source, rest) = line.strip_prefix("//")?.split_once(" on ")?;
+    let (path, options) = rest.rsplit_once(" (")?;
+    if !path.starts_with('/') || !options.starts_with("smbfs,") {
+        return None;
     }
-    mounts
+    let (user, remote) = source.split_once('@')?;
+    let token = user.trim_end_matches(':').strip_prefix("mounter-")?;
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (host, volume) = remote.split_once('/')?;
+    let (host, port) = host.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    if !matches!(host, "localhost" | "127.0.0.1") || port == 0 || volume.is_empty() {
+        return None;
+    }
+    Some(MountInfo {
+        share: volume.to_owned(),
+        port,
+        path: path.to_owned(),
+    })
+}
+
+fn find_smb_mounts() -> Vec<MountInfo> {
+    let Ok(output) = Command::new("mount").output() else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_mount)
+        .collect()
 }
 
 /// Kill the mounter process listening on the given port.
 fn kill_server(port: u16) -> bool {
     let output = match Command::new("lsof")
-        .args(["-ti", &format!(":{port}")])
+        .args([
+            "-nP",
+            "-t",
+            "-a",
+            "-sTCP:LISTEN",
+            &format!("-iTCP@127.0.0.1:{port}"),
+        ])
         .output()
     {
         Ok(o) => o,
@@ -156,8 +150,15 @@ fn kill_server(port: u16) -> bool {
                 .output()
             {
                 let comm = String::from_utf8_lossy(&ps.stdout);
-                if comm.trim().contains("mounter") {
-                    let _ = Command::new("kill").arg(pid.to_string()).status();
+                if pid > 1
+                    && std::path::Path::new(comm.trim())
+                        .file_name()
+                        .is_some_and(|n| n == "mounter")
+                    && Command::new("kill")
+                        .arg(pid.to_string())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                {
                     eprintln!("  killed server pid {pid}");
                     killed = true;
                 }
@@ -167,7 +168,7 @@ fn kill_server(port: u16) -> bool {
     killed
 }
 
-/// Unmount a single mount with escalating force.
+/// Leave the server running if the OS cannot unmount cleanly.
 fn unmount_one(info: &MountInfo) -> bool {
     eprintln!("Unmounting {} ({})", info.share, info.path);
 
@@ -179,52 +180,33 @@ fn unmount_one(info: &MountInfo) -> bool {
         .unwrap_or(false)
     {
         eprintln!("  unmounted");
-        kill_server(info.port);
+        if !kill_server(info.port) {
+            eprintln!("  Could not confirm server shutdown on port {}", info.port);
+            return false;
+        }
         return true;
     }
 
     // Strategy 2: platform-specific
-    if is_macos() {
-        if Command::new("diskutil")
+    if is_macos()
+        && Command::new("diskutil")
             .args(["unmount", &info.path])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
-        {
-            eprintln!("  unmounted (diskutil)");
-            kill_server(info.port);
-            return true;
+    {
+        eprintln!("  unmounted (diskutil)");
+        if !kill_server(info.port) {
+            eprintln!("  Could not confirm server shutdown on port {}", info.port);
+            return false;
         }
-    }
-
-    // Strategy 3: kill the server first, then force unmount.
-    // Killing the server drops the TCP connection, which makes the OS
-    // release the mount more willingly.
-    eprintln!("  mount busy — killing server and force-unmounting");
-    kill_server(info.port);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    let force_ok = if is_macos() {
-        Command::new("diskutil")
-            .args(["unmount", "force", &info.path])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    } else {
-        // Linux: lazy unmount detaches immediately
-        Command::new("umount")
-            .args(["-l", &info.path])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-
-    if force_ok {
-        eprintln!("  force-unmounted");
         return true;
     }
 
-    eprintln!("  failed to unmount {}", info.path);
+    eprintln!(
+        "  could not unmount {}. Close open files and try again. Server left running.",
+        info.path
+    );
     false
 }
 
@@ -261,6 +243,10 @@ pub fn cmd_unmount(target: &str) -> i32 {
         return 1;
     }
 
+    if matched.len() > 1 {
+        eprintln!("Ambiguous mount name. Use an absolute mount path.");
+        return 1;
+    }
     let mut failures = 0;
     for m in matched {
         if !unmount_one(m) {
@@ -282,17 +268,25 @@ pub fn cmd_list() {
 }
 
 pub fn parse_remote(spec: &str) -> (Option<String>, String, String) {
-    let mut rest = spec.to_string();
-    let mut user = None;
-    if let Some(at) = rest.find('@') {
-        user = Some(rest[..at].to_string());
-        rest = rest[at + 1..].to_string();
-    }
-    if let Some(colon) = rest.find(':') {
-        let host = rest[..colon].to_string();
-        let path = rest[colon + 1..].to_string();
-        (user, host, path)
-    } else {
-        (user, rest, String::new())
-    }
+    let (target, path) = spec.split_once(':').unwrap_or((spec, ""));
+    let (user, host) = target
+        .split_once('@')
+        .map_or((None, target), |(u, h)| (Some(u.to_owned()), h));
+    (user, host.to_owned(), path.to_owned())
+}
+
+#[test]
+fn mount_selection_requires_a_generated_user_and_preserves_spaces() {
+    let line = "//mounter-0123456789abcdef0123456789abcdef@localhost:3456/files on /Users/me/My Files (smbfs, nodev, mounted by me)";
+    assert_eq!(parse_mount(line).unwrap().path, "/Users/me/My Files");
+    assert!(parse_mount(&line.replace("localhost", "files")).is_none());
+    assert!(parse_mount(&line.replace("mounter-", "")).is_none());
+}
+
+#[test]
+fn remote_path_preserves_at_sign() {
+    assert_eq!(
+        parse_remote("host:/a@b:c"),
+        (None, "host".into(), "/a@b:c".into())
+    );
 }

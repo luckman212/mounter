@@ -1,15 +1,17 @@
 //! SMB2 command handlers.
 
-use super::super::pattern::is_spotlight_inhibitor;
+use super::super::pattern::{is_apple_metadata, is_spotlight_inhibitor};
 use super::super::session::SmbSession;
 use super::super::types::OpenHandle;
-use crate::sftp::{FileAttr, SSH_FXF_CREAT, SSH_FXF_READ, SSH_FXF_TRUNC, SSH_FXF_WRITE};
+use crate::sftp::{
+    FileAttr, SSH_FXF_CREAT, SSH_FXF_EXCL, SSH_FXF_READ, SSH_FXF_TRUNC, SSH_FXF_WRITE,
+};
 use crate::smb2::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl SmbSession {
     pub(crate) fn handle_create(&mut self, hdr: &Smb2Header, body: &[u8], out: &mut Vec<u8>) {
-        if body.len() < 48 {
+        if body.len() < 56 {
             self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
             return;
         }
@@ -27,7 +29,13 @@ impl SmbSession {
 
         // Extract filename (UTF-16LE, offset from start of SMB2 header)
         let name_start = name_offset.saturating_sub(SMB2_HEADER_SIZE);
-        let rel_name = if name_length > 0 && name_start + name_length <= body.len() {
+        if name_length > 0
+            && (name_start < 56 || name_length % 2 != 0 || name_start + name_length > body.len())
+        {
+            self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+            return;
+        }
+        let rel_name = if name_length > 0 {
             from_utf16le(&body[name_start..name_start + name_length])
         } else {
             String::new()
@@ -43,9 +51,11 @@ impl SmbSession {
                 self.handles.insert(
                     handle_id,
                     OpenHandle {
-                        sftp_handle: None,
+                        read_handle: None,
+                        write_handle: None,
                         path: "srvsvc".into(),
                         is_dir: false,
+                        can_list: false,
                         is_pipe: true,
                         pipe_response: None,
                         dir_entries: None,
@@ -112,6 +122,21 @@ impl SmbSession {
             return;
         }
 
+        // Do not create or truncate names hidden by the metadata filter.
+        if is_apple_metadata(basename) && create_disposition != FILE_OPEN {
+            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+            return;
+        }
+        if (self.read_only || path == self.root_path)
+            && !matches!(
+                create_disposition,
+                FILE_OPEN | FILE_OPEN_IF | FILE_SUPERSEDE
+            )
+        {
+            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+            return;
+        }
+
         // Handle create dispositions
         // FILE_SUPERSEDE (0) is treated as FILE_OPEN for existing files (macOS uses it for share root)
         match create_disposition {
@@ -120,7 +145,9 @@ impl SmbSession {
                     Ok((attr, is_dir)) => {
                         self.respond_create_success(hdr, &path, &attr, is_dir, out);
                     }
-                    Err(_) if create_disposition == FILE_OPEN_IF => {
+                    Err(STATUS_OBJECT_NAME_NOT_FOUND)
+                        if create_disposition == FILE_OPEN_IF && !self.read_only =>
+                    {
                         // Create it
                         if want_dir {
                             if let Err(e) = self.sftp.mkdir(&path, 0o755) {
@@ -138,11 +165,14 @@ impl SmbSession {
                         } else {
                             match self.sftp.open(
                                 &path,
-                                SSH_FXF_CREAT | SSH_FXF_READ | SSH_FXF_WRITE,
+                                SSH_FXF_CREAT | SSH_FXF_EXCL | SSH_FXF_READ | SSH_FXF_WRITE,
                                 0o644,
                             ) {
                                 Ok(sftp_handle) => {
-                                    let _ = self.sftp.close(&sftp_handle);
+                                    if self.sftp.close(&sftp_handle).is_err() {
+                                        self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                                        return;
+                                    }
                                     self.invalidate_path(&path);
                                     match self.stat_cached(&path) {
                                         Ok((attr, is_dir)) => {
@@ -166,18 +196,20 @@ impl SmbSession {
                     return;
                 }
                 if want_dir {
-                    if let Err(_) = self.sftp.mkdir(&path, 0o755) {
+                    if self.sftp.mkdir(&path, 0o755).is_err() {
                         self.error_response(hdr, STATUS_ACCESS_DENIED, out);
                         return;
                     }
                 } else {
-                    match self.sftp.open(
-                        &path,
-                        SSH_FXF_CREAT | SSH_FXF_WRITE | SSH_FXF_TRUNC,
-                        0o644,
-                    ) {
+                    match self
+                        .sftp
+                        .open(&path, SSH_FXF_CREAT | SSH_FXF_WRITE | SSH_FXF_EXCL, 0o644)
+                    {
                         Ok(h) => {
-                            let _ = self.sftp.close(&h);
+                            if self.sftp.close(&h).is_err() {
+                                self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                                return;
+                            }
                         }
                         Err(_) => {
                             self.error_response(hdr, STATUS_ACCESS_DENIED, out);
@@ -194,12 +226,22 @@ impl SmbSession {
                 }
             }
             FILE_OVERWRITE | FILE_OVERWRITE_IF => {
-                match self
-                    .sftp
-                    .open(&path, SSH_FXF_CREAT | SSH_FXF_TRUNC | SSH_FXF_WRITE, 0o644)
-                {
+                match self.sftp.open(
+                    &path,
+                    SSH_FXF_TRUNC
+                        | SSH_FXF_WRITE
+                        | if create_disposition == FILE_OVERWRITE_IF {
+                            SSH_FXF_CREAT
+                        } else {
+                            0
+                        },
+                    0o644,
+                ) {
                     Ok(h) => {
-                        let _ = self.sftp.close(&h);
+                        if self.sftp.close(&h).is_err() {
+                            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                            return;
+                        }
                     }
                     Err(_) => {
                         self.error_response(hdr, STATUS_ACCESS_DENIED, out);
@@ -231,9 +273,11 @@ impl SmbSession {
         self.handles.insert(
             handle_id,
             OpenHandle {
-                sftp_handle: None, // opened lazily on read/write
+                read_handle: None,
+                write_handle: None, // opened lazily on read/write
                 path: path.to_string(),
                 is_dir,
+                can_list: false,
                 is_pipe: false,
                 pipe_response: None,
                 dir_entries: None,
@@ -289,17 +333,28 @@ impl SmbSession {
             0
         };
 
-        if let Some(handle) = self.handles.remove(&fid) {
-            if let Some(ref sftp_h) = handle.sftp_handle {
-                let _ = self.sftp.close(sftp_h);
-            }
+        let Some(handle) = self.handles.remove(&fid) else {
+            self.error_response(hdr, STATUS_INVALID_PARAMETER, out);
+            return;
+        };
+        self.notifications.close(Some(fid));
+        let mut failed = false;
+        for file in [handle.read_handle, handle.write_handle]
+            .into_iter()
+            .flatten()
+        {
+            failed |= self.sftp.close(&file).is_err();
+        }
+        if failed {
+            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+            return;
         }
 
         let mut resp = Vec::with_capacity(60);
         resp.extend_from_slice(&60u16.to_le_bytes()); // StructureSize
         resp.extend_from_slice(&0u16.to_le_bytes()); // Flags
         resp.extend_from_slice(&0u32.to_le_bytes()); // Reserved
-        resp.extend_from_slice(&[0u8; 48]); // Times + sizes (all zero = don't update)
+        resp.extend_from_slice(&[0u8; 52]); // Times + sizes (all zero = don't update)
 
         hdr.write_response(STATUS_SUCCESS, &resp, out);
     }

@@ -16,28 +16,29 @@ pub fn smb_pattern_match(pattern: &str, name: &str) -> bool {
     // Simple wildcard matching
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
-    wildcard_match(&p, &n, 0, 0)
-}
-
-fn wildcard_match(p: &[char], n: &[char], pi: usize, ni: usize) -> bool {
-    if pi == p.len() {
-        return ni == n.len();
-    }
-    if p[pi] == '*' {
-        // '*' matches zero or more characters
-        for skip in 0..=n.len().saturating_sub(ni) {
-            if wildcard_match(p, n, pi + 1, ni + skip) {
-                return true;
-            }
+    // Backtrack only to the latest star. Recursing on every possible
+    // match can exhaust the thread stack on long patterns.
+    let (mut pi, mut ni) = (0, 0);
+    let mut star = None;
+    while ni < n.len() {
+        if p.get(pi) == Some(&'*') {
+            pi += 1;
+            star = Some((pi, ni));
+        } else if p
+            .get(pi)
+            .is_some_and(|c| *c == '?' || c.eq_ignore_ascii_case(&n[ni]))
+        {
+            pi += 1;
+            ni += 1;
+        } else if let Some((resume, matched)) = star {
+            pi = resume;
+            ni = matched + 1;
+            star = Some((resume, ni));
+        } else {
+            return false;
         }
-        false
-    } else if ni < n.len()
-        && (p[pi] == '?' || p[pi].to_ascii_lowercase() == n[ni].to_ascii_lowercase())
-    {
-        wildcard_match(p, n, pi + 1, ni + 1)
-    } else {
-        false
     }
+    p[pi..].iter().all(|c| *c == '*')
 }
 
 pub fn is_apple_metadata(name: &str) -> bool {

@@ -26,8 +26,8 @@ impl Smb2Header {
         }
         Some(Smb2Header {
             command: u16::from_le_bytes([buf[12], buf[13]]),
-            status: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
-            flags: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+            status: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            flags: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
             message_id: u64::from_le_bytes([
                 buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
             ]),

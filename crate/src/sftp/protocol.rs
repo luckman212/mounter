@@ -49,5 +49,7 @@ pub const SSH_FXF_APPEND: u32 = 0x0000_0004;
 
 pub(crate) const SFTP_PROTO_VERSION: u32 = 3;
 pub(crate) const MAX_READ_SIZE: u32 = 262144; // 256KB — most servers support this
-pub(crate) const MAX_WRITE_SIZE: u32 = 262144;
+pub(crate) const MAX_WRITE_SIZE: u32 = 128 * 1024; // leave space for SFTP framing
 pub(crate) const READ_PIPELINE: usize = 8; // concurrent READ requests
+
+pub(crate) const SSH_FXP_EXTENDED: u8 = 200;

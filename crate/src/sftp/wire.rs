@@ -32,6 +32,11 @@ impl Buf {
         self.put_u32(b.len() as u32);
         self.0.extend_from_slice(b);
     }
+    pub(crate) fn put_times(&mut self, atime: u32, mtime: u32) {
+        self.put_u32(SSH_FILEXFER_ATTR_ACMODTIME);
+        self.put_u32(atime);
+        self.put_u32(mtime);
+    }
     pub(crate) fn put_attrs(&mut self, attrs: &FileAttr) {
         let mut flags = 0u32;
         flags |= SSH_FILEXFER_ATTR_SIZE;

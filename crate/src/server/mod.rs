@@ -2,6 +2,7 @@
 
 mod cache;
 mod handlers;
+mod notify;
 mod pattern;
 mod session;
 mod types;
