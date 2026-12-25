@@ -267,6 +267,7 @@ fn dir_cache_evict_expired() {
 #[test]
 fn readahead_hit_within_buffer() {
     let ra = ReadAhead {
+        captured: Instant::now(),
         data: vec![0u8; 512 * 1024], // 512KB
         offset: 1000,
     };
@@ -281,6 +282,7 @@ fn readahead_hit_within_buffer() {
 #[test]
 fn readahead_miss_before_buffer() {
     let ra = ReadAhead {
+        captured: Instant::now(),
         data: vec![0u8; 1024],
         offset: 5000,
     };
@@ -292,6 +294,7 @@ fn readahead_miss_before_buffer() {
 #[test]
 fn readahead_miss_past_buffer() {
     let ra = ReadAhead {
+        captured: Instant::now(),
         data: vec![0u8; 1024],
         offset: 0,
     };
@@ -833,4 +836,123 @@ fn repeated_watch_cancellation_leaves_no_pending_state() {
         assert_eq!(read_u32_le(&replies[0], 12), STATUS_CANCELLED);
         assert!(!s.watching());
     }
+}
+
+fn directory_query(s: &mut SmbSession, fid: u64, pattern: &str, flags: u8) -> Vec<u8> {
+    let mut body = vec![0; 32];
+    body[0] = 33;
+    body[2] = 37;
+    body[3] = flags;
+    body[8..16].copy_from_slice(&fid.to_le_bytes());
+    body[16..24].copy_from_slice(&fid.to_le_bytes());
+    let name = to_utf16le(pattern);
+    body[24..26].copy_from_slice(&96u16.to_le_bytes());
+    body[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    body[28..32].copy_from_slice(&65536u32.to_le_bytes());
+    body.extend(name);
+    request(s, SMB2_QUERY_DIRECTORY, &body)
+}
+
+fn await_change(s: &mut SmbSession, action: u32) {
+    let start = Instant::now();
+    loop {
+        let responses = s.poll_notifications();
+        if let Some(reply) = responses.first() {
+            assert_eq!(read_u32_le(reply, 12), STATUS_SUCCESS);
+            assert_eq!(read_u32_le(reply, 80), action);
+            assert_eq!(from_utf16le(&reply[88..]), "test.foo");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "watch missed action {action}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_empty_file_then_external_write() {
+    let (dir, mut s) = local_session("empty");
+    s.read_only = true;
+    let fid = open_root(&mut s);
+    let path = dir.0.join("test.foo");
+    let listing = directory_query(&mut s, fid, "*", 1);
+    assert_eq!(read_u32_le(&listing, 12), STATUS_NO_MORE_FILES);
+    let first = watch_frame(&s, fid, 1, 0x1f, 4096);
+    assert_eq!(read_u32_le(&s.handle_message(&first), 12), STATUS_PENDING);
+    std::fs::write(&path, b"").unwrap();
+    await_change(&mut s, 1);
+    let empty = directory_query(&mut s, fid, "*", 1);
+    assert_eq!(read_u64_le(&empty, 76 + 40), 0);
+    // Finder can open and close a file between one-shot watches.
+    let tmp = request(&mut s, SMB2_CREATE, &create_body("test.foo", FILE_OPEN));
+    assert_eq!(read_u32_le(&tmp, 12), STATUS_SUCCESS);
+    let mut close = vec![0; 24];
+    close[8..16].copy_from_slice(&s.last_create_handle.to_le_bytes());
+    assert_eq!(status(&mut s, SMB2_CLOSE, &close), STATUS_SUCCESS);
+    s.dir_cache.invalidate(&s.root_path);
+    let second = watch_frame(&s, fid, 2, 0x1f, 4096);
+    assert_eq!(read_u32_le(&s.handle_message(&second), 12), STATUS_PENDING);
+    std::fs::write(&path, b"1234\n").unwrap();
+    await_change(&mut s, 3);
+    let updated = directory_query(&mut s, fid, "test.foo", 2);
+    assert_eq!(read_u32_le(&updated, 12), STATUS_SUCCESS);
+    assert_eq!(
+        read_u64_le(&updated, 76 + 40),
+        5,
+        "stale named lookup on same handle"
+    );
+    let opened = request(&mut s, SMB2_CREATE, &create_body("test.foo", FILE_OPEN));
+    assert_eq!(read_u64_le(&opened, 68 + 48), 5);
+    let mut read = vec![0; 48];
+    read[4] = 16;
+    read[16..24].copy_from_slice(&s.last_create_handle.to_le_bytes());
+    assert_eq!(&request(&mut s, SMB2_READ, &read)[84..], b"1234\n");
+}
+
+#[test]
+fn named_lookup_preserves_wildcard_cursor_and_reopen_restarts() {
+    let (mut s, fid) = watch_session();
+    let entries = |size| {
+        vec![
+            DirEntry {
+                name: "a".into(),
+                attrs: test_attr(size, 0o100644),
+            },
+            DirEntry {
+                name: "b".into(),
+                attrs: test_attr(9, 0o100644),
+            },
+        ]
+    };
+    s.dir_cache.insert(s.root_path.clone(), entries(0));
+    let first = directory_query(&mut s, fid, "*", 3);
+    assert_eq!(from_utf16le(&first[180..]), "a");
+    s.invalidate_subtree("/home/user");
+    s.dir_cache.insert(s.root_path.clone(), entries(5));
+    let lookup = directory_query(&mut s, fid, "a", 2);
+    assert_eq!(read_u64_le(&lookup, 116), 5);
+    let next = directory_query(&mut s, fid, "*", 2);
+    assert_eq!(from_utf16le(&next[180..]), "b");
+    let restart = directory_query(&mut s, fid, "*", 0x12);
+    assert_eq!(from_utf16le(&restart[180..]), "a");
+    assert_eq!(read_u64_le(&restart, 116), 5);
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_read_open_rechecks_cached_zero_without_watch() {
+    let (dir, mut s) = local_session("recheck");
+    let file = dir.0.join("test.foo");
+    std::fs::write(&file, b"").unwrap();
+    let fid = open_root(&mut s);
+    assert_eq!(read_u64_le(&directory_query(&mut s, fid, "*", 1), 116), 0);
+    std::fs::write(&file, b"1234\n").unwrap();
+    let mut body = create_body("test.foo", FILE_OPEN);
+    body[24..28].copy_from_slice(&FILE_READ_DATA.to_le_bytes());
+    let opened = request(&mut s, SMB2_CREATE, &body);
+    assert_eq!(read_u32_le(&opened, 12), STATUS_SUCCESS);
+    assert_eq!(read_u64_le(&opened, 116), 5);
 }

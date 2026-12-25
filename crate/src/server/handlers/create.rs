@@ -19,7 +19,7 @@ impl SmbSession {
         // MS-SMB2 2.2.13 CREATE Request body layout:
         // 0-1: StructureSize=57, 2: SecurityFlags, 3: OplockLevel
         // 4-7: ImpersonationLevel, 8-15: SmbCreateFlags, 16-23: Reserved
-        let _desired_access = read_u32_le(body, 24);
+        let desired_access = read_u32_le(body, 24);
         let _file_attributes = read_u32_le(body, 28);
         let _share_access = read_u32_le(body, 32);
         let create_disposition = read_u32_le(body, 36);
@@ -135,6 +135,18 @@ impl SmbSession {
         {
             self.error_response(hdr, STATUS_ACCESS_DENIED, out);
             return;
+        }
+
+        // A client may skip READ entirely when CREATE reports EOF=0.
+        // Revalidate a cached empty regular file on a data open even if
+        // Finder has not rearmed its one-shot watch yet.
+        if desired_access & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
+            && self
+                .cache
+                .get(&path)
+                .is_some_and(|(a, dir)| !dir && a.size == 0)
+        {
+            self.invalidate_path(&path);
         }
 
         // Handle create dispositions

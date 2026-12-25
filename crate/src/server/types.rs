@@ -9,6 +9,7 @@ use std::sync::Arc;
 /// sends 2KB resource-fork probes after each 512KB read) are served
 /// without an extra SFTP round-trip.
 pub(crate) struct ReadAhead {
+    pub(crate) captured: std::time::Instant,
     pub(crate) data: Vec<u8>,
     pub(crate) offset: u64, // start offset of buffered data
 }

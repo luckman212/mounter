@@ -55,6 +55,7 @@ impl SmbSession {
 
         // Try to serve from read-ahead buffer first
         if let Some(ref ra) = handle.readahead
+            && ra.captured.elapsed() < std::time::Duration::from_secs(2)
             && offset >= ra.offset
             && offset + length <= ra.offset + ra.data.len() as u64
         {
@@ -74,7 +75,11 @@ impl SmbSession {
             }
             Ok(data) => {
                 Self::write_read_response(hdr, &data, out);
-                handle.readahead = Some(ReadAhead { data, offset });
+                handle.readahead = Some(ReadAhead {
+                    captured: std::time::Instant::now(),
+                    data,
+                    offset,
+                });
             }
             Err(_) => self.error_response(hdr, STATUS_ACCESS_DENIED, out),
         }

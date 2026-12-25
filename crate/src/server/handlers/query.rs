@@ -20,7 +20,7 @@ impl SmbSession {
         let info_level = body[2];
         let flags = body[3];
         let fid = self.resolve_fid(read_u64_le(body, 8));
-        let restart = flags & 0x01 != 0; // RESTART_SCANS
+        let restart = flags & (0x01 | 0x10) != 0; // RESTART_SCANS or REOPEN
 
         // Parse search pattern (MS-SMB2 2.2.33)
         let name_offset = read_u16_le(body, 24) as usize;
@@ -49,39 +49,38 @@ impl SmbSession {
             }
         };
 
-        // Fetch directory listing — check session-level dir cache first,
-        // then per-handle cache, then fall back to SFTP readdir.
-        if handle.dir_entries.is_none() || restart {
-            let dir_path = handle.path.clone();
-            if let Some(cached) = self.dir_cache.get(&dir_path) {
-                log::debug!("QUERY_DIRECTORY: dir cache hit for {dir_path}");
-                handle.dir_entries = Some(cached);
-                if restart {
-                    handle.dir_offset = 0;
-                }
+        // Only a continuation of "*" may use a pinned enumeration. A
+        // filename lookup must see watch invalidations and cache expiry,
+        // without replacing the snapshot or cursor for the next page.
+        let is_wildcard = pattern == "*";
+        let pinned = if is_wildcard && !restart {
+            handle.dir_entries.clone()
+        } else {
+            None
+        };
+        let dir_path = &handle.path;
+        let entries = if let Some(entries) = pinned {
+            entries
+        } else {
+            let entries = if let Some(cached) = self.dir_cache.get(dir_path) {
+                cached
             } else {
-                match self.sftp.readdir(&dir_path) {
-                    Ok(entries) => {
-                        // Populate both caches
-                        self.cache.insert_dir_entries(&dir_path, &entries);
-                        self.dir_cache.insert(dir_path.clone(), entries);
-                        handle.dir_entries = self.dir_cache.get(&dir_path);
-                        handle.dir_offset = 0;
-                    }
-                    Err(_) => {
+                let entries = match self.sftp.readdir(dir_path) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        log::debug!("QUERY_DIRECTORY failed: {e}");
                         self.error_response(hdr, STATUS_ACCESS_DENIED, out);
                         return;
                     }
-                }
+                };
+                self.cache.insert_dir_entries(dir_path, &entries);
+                self.dir_cache.insert(dir_path.clone(), entries)
+            };
+            if is_wildcard {
+                handle.dir_entries = Some(entries.clone());
+                handle.dir_offset = 0;
             }
-        }
-
-        let entries = match &handle.dir_entries {
-            Some(e) => e,
-            None => {
-                self.error_response(hdr, STATUS_NO_MORE_FILES, out);
-                return;
-            }
+            entries
         };
 
         // Fake Spotlight-inhibitor files so macOS skips volume indexing
@@ -107,7 +106,6 @@ impl SmbSession {
         };
 
         // Filter entries by search pattern
-        let is_wildcard = pattern == "*";
         let filtered: Vec<&DirEntry> = if let Some(ref fe) = fake_entry {
             vec![fe]
         } else if is_wildcard {
@@ -141,6 +139,13 @@ impl SmbSession {
         for entry in &filtered {
             if count >= max_entries {
                 break;
+            }
+            if !is_wildcard {
+                log::debug!(
+                    "QUERY_DIRECTORY fid={fid} name={:?} size={}",
+                    entry.name,
+                    entry.attrs.size
+                );
             }
             let name_bytes = to_utf16le(&entry.name);
             if dir_data.len().next_multiple_of(8) + 104 + name_bytes.len() > limit {

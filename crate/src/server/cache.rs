@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 // ── Attr cache ──────────────────────────────────────────────────────
 
-const CACHE_TTL_SECS: u64 = 30;
+const CACHE_TTL_SECS: u64 = 2;
 const NEG_CACHE_TTL_SECS: u64 = 60; // longer for negative since Apple metadata never exists
 
 pub struct CachedAttr {
@@ -100,7 +100,7 @@ impl Default for AttrCache {
 // macOS sends per-file CREATE+QUERY_DIRECTORY+CLOSE compounds for stat
 // lookups.  Without this cache, each compound triggers a full SFTP readdir.
 
-const DIR_CACHE_TTL_SECS: u64 = 15;
+const DIR_CACHE_TTL_SECS: u64 = 2;
 
 pub struct CachedDir {
     pub(crate) entries: Arc<Vec<DirEntry>>,
@@ -128,14 +128,16 @@ impl DirCache {
         })
     }
 
-    pub fn insert(&mut self, path: String, entries: Vec<DirEntry>) {
+    pub fn insert(&mut self, path: String, entries: Vec<DirEntry>) -> Arc<Vec<DirEntry>> {
+        let entries = Arc::new(entries);
         self.dirs.insert(
             path,
             CachedDir {
-                entries: Arc::new(entries),
+                entries: entries.clone(),
                 expires: Instant::now() + Duration::from_secs(DIR_CACHE_TTL_SECS),
             },
         );
+        entries
     }
 
     pub fn invalidate(&mut self, path: &str) {

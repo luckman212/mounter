@@ -19,7 +19,7 @@ pub(super) struct Notifications {
     groups: Vec<Group>,
     ready: Vec<Vec<u8>>,
     // A client normally rearms immediately after a one-shot completion.
-    recent: Option<(String, bool, Instant, Snapshot)>,
+    recent: std::collections::VecDeque<(String, bool, Instant, Snapshot)>,
 }
 
 struct Group {
@@ -114,6 +114,7 @@ fn diff<'a>(old: &'a Snapshot, new: &'a Snapshot) -> Vec<Event<'a>> {
         };
         let mut mask = 0;
         if a.size != b.size {
+            log::debug!("watch size name={name:?} {} -> {}", a.size, b.size);
             mask |= 8 | 16;
         }
         if a.mtime != b.mtime {
@@ -154,12 +155,16 @@ impl Notifications {
     }
 
     pub(super) fn close(&mut self, fid: Option<u64>) {
-        self.recent = None;
+        // Closing a transient file (or reopening the watched directory)
+        // must not lose changes between one-shot requests.
+        if fid.is_none() {
+            self.recent.clear();
+        }
         self.finish(|w| fid.is_none_or(|f| w.fid == f), STATUS_NOTIFY_CLEANUP);
     }
 
     pub(super) fn renamed(&mut self, old: &str, new: &str) {
-        self.recent = None;
+        self.recent.clear();
         for g in &mut self.groups {
             if let Ok(suffix) = std::path::Path::new(&g.path).strip_prefix(old) {
                 let dest = if suffix.as_os_str().is_empty() {
@@ -238,10 +243,15 @@ impl SmbSession {
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 // Seed from Finder's last listing to catch changes before the first poll.
-                let previous = if state.recent.as_ref().is_some_and(|(p, r, t, _)| {
-                    p == &handle.path && *r == recursive && t.elapsed() < Duration::from_secs(10)
-                }) {
-                    state.recent.take().map(|(_, _, _, snapshot)| snapshot)
+                state
+                    .recent
+                    .retain(|(_, _, t, _)| t.elapsed() < Duration::from_secs(30));
+                let previous = if let Some(i) = state
+                    .recent
+                    .iter()
+                    .position(|(p, r, _, _)| p == &handle.path && *r == recursive)
+                {
+                    state.recent.remove(i).map(|(_, _, _, snapshot)| snapshot)
                 } else if recursive {
                     None
                 } else {
@@ -275,6 +285,13 @@ impl SmbSession {
             filter: read_u32_le(body, 24) & 0x17f,
             limit: (read_u32_le(body, 4) as usize).min(65536),
         };
+        log::debug!(
+            "watch start fid={fid} async={} filter={:#x} recursive={recursive} limit={} baseline={}",
+            request.id,
+            request.filter,
+            request.limit,
+            state.groups[index].previous.is_some()
+        );
         let pending = request.frame(STATUS_PENDING, ERROR_BODY);
         state.groups[index].requests.push(request);
         Ok(pending)
@@ -301,9 +318,16 @@ impl SmbSession {
                     if let Some(old) = &g.previous {
                         let events = diff(old, &next);
                         if !events.is_empty() {
+                            log::debug!("watch diff path={:?} events={}", g.path, events.len());
                             changed.push(g.path.clone());
                             g.requests.retain(|w| {
                                 if let Some(response) = w.changes(&events) {
+                                    log::debug!(
+                                        "watch complete fid={} async={} status={:#x}",
+                                        w.fid,
+                                        w.id,
+                                        read_u32_le(&response, 12)
+                                    );
                                     state.ready.push(response);
                                     false
                                 } else {
@@ -313,7 +337,12 @@ impl SmbSession {
                         }
                     }
                     if g.requests.is_empty() {
-                        state.recent = Some((g.path.clone(), g.recursive, now, next));
+                        if state.recent.len() >= 4 {
+                            state.recent.pop_front();
+                        }
+                        state
+                            .recent
+                            .push_back((g.path.clone(), g.recursive, now, next));
                     } else {
                         g.previous = Some(next);
                     }
