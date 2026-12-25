@@ -40,6 +40,17 @@ impl Drop for Scan {
 }
 
 impl Scan {
+    #[cfg(test)]
+    pub(crate) fn completed(value: SftpResult<Snapshot>) -> Self {
+        let (tx, result) = mpsc::sync_channel(1);
+        tx.send(value).unwrap();
+        Self {
+            cancelled: Default::default(),
+            deadline: Instant::now(),
+            result,
+        }
+    }
+
     pub(crate) fn result(&self) -> Option<SftpResult<Snapshot>> {
         match self.result.try_recv() {
             Ok(r) => Some(r),
@@ -130,7 +141,11 @@ fn worker(cmd: std::process::Command, recv: Receiver<Job>) {
 
 impl Job {
     fn check(&self) -> SftpResult<()> {
-        if self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline {
+            // Match Scan::result when the worker observes the deadline first.
+            return Err(SftpError::Disconnected);
+        }
+        if self.cancelled.load(Ordering::Relaxed) {
             return Err(SftpError::Status(4, "directory scan stopped".into()));
         }
         Ok(())

@@ -180,8 +180,8 @@ fn ssh_args_default_do_not_accept_new_host_keys() {
             .any(|a| a == "-oStrictHostKeyChecking=accept-new")
     );
     assert!(args.contains(&"-oBatchMode=yes".to_string()));
-    assert!(args.contains(&"-oServerAliveInterval=15".to_string()));
-    assert!(args.contains(&"-oServerAliveCountMax=3".to_string()));
+    assert!(args.contains(&"-oServerAliveInterval=3".to_string()));
+    assert!(args.contains(&"-oServerAliveCountMax=2".to_string()));
     assert!(
         args.windows(3)
             .any(|w| w[0] == "--" && w[1] == "alice@example.com" && w[2] == "sftp")
@@ -291,4 +291,41 @@ fn read_continues_after_first_full_pipeline() {
     let size = READ_PIPELINE * chunk.len();
     let data = session.read(b"file", 0, size as u32 + 4).unwrap();
     assert_eq!(&data[size..], b"tail");
+}
+
+#[test]
+fn stalled_ssh_handshake_has_bounded_wait() {
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("15");
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        SftpSession::start_with_timeout(cmd, 1),
+        Err(super::SftpError::Disconnected)
+    ));
+    assert!(start.elapsed() < std::time::Duration::from_secs(4));
+}
+
+#[test]
+fn failed_ssh_child_reports_eof_without_waiting_for_timeout() {
+    let start = std::time::Instant::now();
+    assert!(
+        SftpSession::start_with_timeout(std::process::Command::new("/usr/bin/false"), 5).is_err()
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn unresponsive_server_after_login_times_out() {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r"printf '\000\000\000\005\002\000\000\000\003'; exec /bin/sleep 15",
+    ]);
+    let session = SftpSession::start_with_timeout(cmd, 1).unwrap();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        session.realpath("."),
+        Err(super::SftpError::Disconnected)
+    ));
+    assert!(start.elapsed() < std::time::Duration::from_secs(4));
 }

@@ -145,6 +145,15 @@ impl SmbSession {
         h
     }
 
+    pub(crate) fn sftp_status(err: SftpError) -> u32 {
+        match err {
+            SftpError::Status(2, _) => STATUS_OBJECT_NAME_NOT_FOUND,
+            SftpError::Status(3, _) => STATUS_ACCESS_DENIED,
+            SftpError::Status(8, _) => STATUS_NOT_SUPPORTED,
+            _ => STATUS_IO_DEVICE_ERROR,
+        }
+    }
+
     pub(crate) fn stat_cached(&mut self, path: &str) -> Result<(FileAttr, bool), u32> {
         if let Some((attr, is_dir)) = self.cache.get(path) {
             return Ok((attr.clone(), is_dir));
@@ -170,7 +179,7 @@ impl SmbSession {
                 self.cache.insert_negative(path.to_string());
                 Err(STATUS_OBJECT_NAME_NOT_FOUND)
             }
-            Err(_) => Err(STATUS_ACCESS_DENIED),
+            Err(e) => Err(Self::sftp_status(e)),
         }
     }
 

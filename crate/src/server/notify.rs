@@ -45,7 +45,7 @@ struct Group {
     path: String,
     recursive: bool,
     due: Instant,
-    retrying: bool,
+    failures: u8,
     scan: Option<Scan>,
     previous: Option<Snapshot>,
     requests: Vec<Watch>,
@@ -288,7 +288,7 @@ impl SmbSession {
                     path: handle.path.clone(),
                     recursive,
                     due: Instant::now(),
-                    retrying: false,
+                    failures: 0,
                     scan: None,
                     previous,
                     requests: Vec::new(),
@@ -334,7 +334,7 @@ impl SmbSession {
             g.due = now + POLL;
             match result {
                 Ok(next) => {
-                    g.retrying = false;
+                    g.failures = 0;
                     if let Some(old) = &g.previous {
                         let events = diff(old, &next);
                         if !events.is_empty() {
@@ -367,13 +367,11 @@ impl SmbSession {
                         g.previous = Some(next);
                     }
                 }
-                Err(SftpError::Disconnected | SftpError::Io(_) | SftpError::Protocol(_))
-                    if !g.retrying =>
-                {
-                    // Preserve the baseline across one transient failure. Pausing
-                    // here also avoids reconnect storms when a laptop wakes.
-                    g.retrying = true;
-                    g.due = now + Duration::from_secs(6);
+                Err(SftpError::Disconnected | SftpError::Io(_) | SftpError::Protocol(_)) => {
+                    // Finder may never rearm a failed watch. Keep its baseline
+                    // over sleep and network loss; cancellation remains immediate.
+                    g.failures = g.failures.saturating_add(1);
+                    g.due = now + Duration::from_secs(if g.failures == 1 { 6 } else { 12 });
                 }
                 Err(err) => {
                     log::debug!("Directory scan failed: {err}");
@@ -473,6 +471,47 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, 3);
         assert_ne!(events[0].mask & effective_filter(0x147, false, true), 0);
+    }
+
+    #[test]
+    fn finder_watch_survives_repeated_disconnects_and_reports_size_change() {
+        let mut session = SmbSession::new(
+            std::sync::Arc::new(crate::sftp::ReconnectingSftp::dummy()),
+            "/".into(),
+            "test".into(),
+            "user".into(),
+        );
+        let mut header = [0; 64];
+        header[..4].copy_from_slice(SMB2_MAGIC);
+        let mut snapshot = Snapshot::from([("test.foo".into(), FileAttr::default())]);
+        session.notifications.groups.push(Group {
+            path: "/".into(),
+            recursive: false,
+            due: Instant::now(),
+            failures: 0,
+            scan: None,
+            previous: Some(snapshot.clone()),
+            requests: vec![Watch {
+                header: Smb2Header::parse(&header).unwrap(),
+                id: 1,
+                fid: 1,
+                filter: effective_filter(0xd47, false, true),
+                limit: 4096,
+            }],
+        });
+        for count in 1..=3 {
+            session.notifications.groups[0].scan =
+                Some(Scan::completed(Err(SftpError::Disconnected)));
+            assert!(session.poll_notifications().is_empty());
+            assert_eq!(session.notifications.groups[0].failures, count);
+        }
+        snapshot.get_mut("test.foo").unwrap().size = 5;
+        session.notifications.groups[0].scan = Some(Scan::completed(Ok(snapshot)));
+        let frames = session.poll_notifications();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(read_u32_le(&frames[0], 80), 3);
+        assert_eq!(from_utf16le(&frames[0][88..]), "test.foo");
+        assert!(!session.watching());
     }
 
     #[test]

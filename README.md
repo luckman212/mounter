@@ -19,12 +19,12 @@ mounter unmount ~/mnt/server
 ```
 
 On macOS the mount runs in the background. Use an empty mount directory.
-For diagnostics add `--foreground` and unmount from a second terminal.
+For diagnostics add `--foreground` and press Ctrl-C to unmount.
 Omit `--read-only` to enable writes. If unmount fails, close open files
 and try again. The server stays up while the mount is busy.
 
 Linux uses GIO, which selects its own mount location. The list and unmount
-commands parse macOS smbfs output. Use the desktop file manager to eject
+commands use the macOS mount table. Use the desktop file manager to eject
 GIO volumes.
 
 ## Commands
@@ -79,8 +79,10 @@ listings about two seconds after each completed scan. A busy server or
 several watched directories can increase that delay. The bridge sends a
 one-shot response, clears affected caches and waits for the client to rearm.
 The local SMB connection handles cancellation, close and logoff without
-waiting for the polling transport. A failed scan can retry once after a
-transport error. A persistent failure ends the request.
+waiting for the polling transport. An outstanding watch retains its last
+snapshot across transport errors and retries after 6 seconds, then every
+12 seconds after failed scans. Changes that cancel out during an outage
+can go undetected.
 
 - Name, type, size, timestamp, mode and ownership differences can be observed.
   Renames appear as a removal and an addition. SFTP v3 lacks a reliable file
@@ -93,7 +95,29 @@ transport error. A persistent failure ends the request.
   data. Over-limit requests can fail while normal file access continues.
   Recursive scans skip symbolic links.
 - Watch scans have a 20-second result deadline and use a bounded queue.
-  Foreground SFTP still has its own timeouts and can stall during outages.
+
+### Network outages and shutdown
+
+SSH keepalives and a background worker detect lost sessions, including
+after sleep. Reconnection attempts back off from 1 to 8 seconds between
+attempts. A stalled SFTP socket has a 10-second inactivity timeout. Finder
+can still pause during detection, queued operations or macOS retries.
+Once offline, new requests needing the remote server fail promptly while
+recovery continues. Reopen files after reconnecting. Mounter never
+automatically repeats a write whose outcome is uncertain.
+
+On macOS, SIGINT and SIGTERM request a clean unmount of an automatically
+mounted volume. If it's busy, close open files, leave the mounted directory
+in any shells and retry. Finder eject and `mounter unmount` also cause the
+server to exit after it observes the detach. A successful detach counts as
+success even if the server already exited. Stop a manually started
+server without a mount point separately.
+
+A separate `mounter --mount-guard` process watches for unexpected server
+exit. It checks the generated SMB username and port before each cleanup
+attempt. It never forces an unmount. A busy volume or termination of both
+processes can still leave a mount behind. Check `mounter list` and use
+`mounter unmount <path>` if needed.
 
 ### Pre-deployment checks on macOS
 
@@ -102,7 +126,9 @@ directory open and use a separate SSH session to create, append to, rename
 and delete files there, allowing several seconds between changes. Check
 that Finder refreshes without navigating away. Repeat with two windows,
 a large directory, and after sleep/wake and a VPN interruption. Verify that
-ordinary reads, closing windows and unmounting remain responsive. Test
+ordinary reads and notifications recover without remounting. Test Ctrl-C,
+SIGTERM and Finder eject on separate mounts. After each, check that
+`mounter list` no longer shows the share. Test
 writable workflows separately with backups before enabling them for users.
 
 ## Safety and limitations

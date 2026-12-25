@@ -6,6 +6,8 @@
 
 mod cli;
 mod daemon;
+#[cfg(target_os = "macos")]
+mod mac_mount;
 use mounter::{client, sftp};
 
 use cli::{cmd_list, cmd_unmount, generate_smb_user, mount_cmd_hint, parse_remote, spawn_mount};
@@ -46,6 +48,14 @@ fn main() {
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.len() < 2 {
         usage();
+    }
+
+    #[cfg(target_os = "macos")]
+    if raw_args[1] == "--mount-guard" {
+        if mac_mount::guard().is_err() {
+            process::exit(1);
+        }
+        return;
     }
 
     // Extract -f/--foreground flag out of args so subsequent parsing is unaffected
@@ -243,6 +253,11 @@ fn main() {
     }
     log::info!("Remote root: {root}");
 
+    if let Err(e) = sftp.start_recovery() {
+        eprintln!("Cannot start SSH recovery thread: {e}");
+        process::exit(1);
+    }
+
     // Start SMB2 server
     let listener = match TcpListener::bind(format!("127.0.0.1:{smb_port}")) {
         Ok(l) => l,
@@ -255,7 +270,19 @@ fn main() {
 
     log::info!("SMB server listening on 127.0.0.1:{local_port}");
 
+    #[cfg(target_os = "macos")]
+    let _guard = mount_point.as_ref().map(|_| {
+        mac_mount::start_guard(&smb_user, local_port).unwrap_or_else(|e| {
+            eprintln!("Cannot start mount cleanup guard: {e}");
+            process::exit(1);
+        })
+    });
     if let Some(ref mp) = mount_point {
+        #[cfg(target_os = "macos")]
+        if let Err(e) = mac_mount::install() {
+            eprintln!("Cannot install shutdown handlers: {e}");
+            process::exit(1);
+        }
         spawn_mount(local_port, &name, mp, &smb_user, is_daemon_child);
         if !is_daemon_child {
             println!("Unmount with: mounter unmount {name}");
@@ -266,19 +293,22 @@ fn main() {
     }
 
     // Accept connections — one thread per client
+    let clients = Arc::new(());
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                // Each worker owns exactly one strong reference to this client.
-                if Arc::strong_count(&sftp) > 16 {
+                // Count only SMB connections. Recovery also holds the SFTP client.
+                if Arc::strong_count(&clients) > 16 {
                     log::warn!("Too many SMB connections");
                     continue;
                 }
+                let slot = Arc::clone(&clients);
                 let sftp = Arc::clone(&sftp);
                 let root = root.clone();
                 let name = name.clone();
                 let smb_user = smb_user.clone();
                 if let Err(e) = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
                     handle_client(stream, sftp, root, name, smb_user, read_only, notify)
                 }) {
                     log::warn!("Cannot start SMB worker: {e}");

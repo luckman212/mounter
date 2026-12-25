@@ -69,7 +69,7 @@ impl SmbSession {
                     Ok(entries) => entries,
                     Err(e) => {
                         log::debug!("QUERY_DIRECTORY failed: {e}");
-                        self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                        self.error_response(hdr, Self::sftp_status(e), out);
                         return;
                     }
                 };
@@ -482,8 +482,8 @@ impl SmbSession {
                             }
                         }
                     }
-                    Err(_) => {
-                        self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                    Err(e) => {
+                        self.error_response(hdr, Self::sftp_status(e), out);
                         return;
                     }
                 }
@@ -499,8 +499,8 @@ impl SmbSession {
                     };
                     match result {
                         Ok(()) => self.invalidate_path(&path),
-                        Err(_) => {
-                            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                        Err(e) => {
+                            self.error_response(hdr, Self::sftp_status(e), out);
                             return;
                         }
                     }

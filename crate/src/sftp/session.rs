@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,7 +49,7 @@ impl SftpSession {
     }
 
     pub(crate) fn start(cmd: Command) -> SftpResult<Self> {
-        Self::start_with_timeout(cmd, 60)
+        Self::start_with_timeout(cmd, 10)
     }
     pub(super) fn start_with_timeout(mut cmd: Command, seconds: u64) -> SftpResult<Self> {
         let (our_sock, child_sock) = UnixStream::pair()?;
@@ -59,15 +60,20 @@ impl SftpSession {
 
         let stdin_fd: OwnedFd = child_sock.try_clone()?.into();
         let stdout_fd: OwnedFd = child_sock.into();
-        cmd.stdin(Stdio::from(stdin_fd))
+        // Terminal Ctrl-C must leave SSH available for the kernel's final flush.
+        cmd.process_group(0)
+            .stdin(Stdio::from(stdin_fd))
             .stdout(Stdio::from(stdout_fd))
             .stderr(Stdio::inherit());
 
+        let reader = our_sock.try_clone()?;
         let child = cmd
             .spawn()
             .map_err(|e| SftpError::Io(io::Error::other(format!("ssh spawn: {e}"))))?;
 
-        let reader = our_sock.try_clone()?;
+        // Command retains copies of the child's socket. Drop them before
+        // waiting for INIT so a failed SSH exec/auth yields immediate EOF.
+        drop(cmd);
         let writer = our_sock;
 
         let session = SftpSession {
@@ -79,6 +85,15 @@ impl SftpSession {
 
         session.sftp_init()?;
         Ok(session)
+    }
+
+    pub(super) fn exited(&self) -> bool {
+        let Ok(mut child) = self._child.lock() else {
+            return true;
+        };
+        child
+            .as_mut()
+            .is_some_and(|p| !matches!(p.try_wait(), Ok(None)))
     }
 
     fn next_id(&self) -> u32 {
@@ -125,12 +140,6 @@ impl SftpSession {
             return Err(SftpError::Protocol("response missing request id".into()));
         }
         Ok(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
-    }
-
-    fn drain_packets(r: &mut dyn Read, count: usize) {
-        for _ in 0..count {
-            let _ = Self::read_packet(r);
-        }
     }
 
     fn send(&self, pkt_type: u8, id: u32, payload: &[u8]) -> SftpResult<()> {
@@ -354,7 +363,12 @@ impl SftpSession {
             Ok(entries)
         })();
 
-        let _ = self.close_handle(&handle);
+        if !matches!(
+            result,
+            Err(SftpError::Disconnected | SftpError::Io(_) | SftpError::Protocol(_))
+        ) {
+            self.close_handle(&handle)?;
+        }
         result
     }
 
@@ -451,24 +465,17 @@ impl SftpSession {
             let mut responses = HashMap::with_capacity(pending.len());
             {
                 let mut r = self.reader.lock().map_err(|_| SftpError::Disconnected)?;
-                for received in 0..pending.len() {
+                for _ in 0..pending.len() {
                     let (t, data) = Self::read_packet(&mut *r)?;
-                    let unread = pending.len() - received - 1;
-                    let resp_id = match Self::response_id(&data) {
-                        Ok(id) => id,
-                        Err(err) => {
-                            Self::drain_packets(&mut *r, unread);
-                            return Err(err);
-                        }
-                    };
+                    // A corrupt stream will be discarded. Waiting for the
+                    // rest of a broken pipeline multiplies the socket timeout.
+                    let resp_id = Self::response_id(&data)?;
                     if !index_by_id.contains_key(&resp_id) {
-                        Self::drain_packets(&mut *r, unread);
                         return Err(SftpError::Protocol(format!(
                             "pipelined read: unexpected response id {resp_id}"
                         )));
                     }
                     if responses.insert(resp_id, (t, data)).is_some() {
-                        Self::drain_packets(&mut *r, unread);
                         return Err(SftpError::Protocol(format!(
                             "pipelined read: duplicate response id {resp_id}"
                         )));
@@ -648,9 +655,9 @@ pub(crate) fn build_ssh_args(
     validate_ssh_target(user, host)?;
 
     let mut args = vec![
-        "-oServerAliveInterval=15".to_string(),
-        "-oServerAliveCountMax=3".to_string(),
-        "-oConnectTimeout=15".to_string(),
+        "-oServerAliveInterval=3".to_string(),
+        "-oServerAliveCountMax=2".to_string(),
+        "-oConnectTimeout=7".to_string(),
         "-oBatchMode=yes".to_string(),
     ];
     if accept_new_host_key {

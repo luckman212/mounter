@@ -74,6 +74,8 @@ pub fn spawn_mount(port: u16, name: &str, mount_point: &str, smb_user: &str, dae
             } else {
                 eprintln!("Mounted at {mp}");
             }
+            #[cfg(target_os = "macos")]
+            crate::mac_mount::supervise(&smb_user, port);
         } else {
             eprintln!("Mount failed for {mp}");
             std::process::exit(1);
@@ -84,20 +86,30 @@ pub fn spawn_mount(port: u16, name: &str, mount_point: &str, smb_user: &str, dae
 // ── Subcommands ─────────────────────────────────────────────────────
 
 /// An active mounter mount parsed from `mount` output.
-struct MountInfo {
-    share: String, // e.g. "myserver"
-    port: u16,     // localhost port
-    path: String,  // mount point, e.g. /Users/x/mnt/myserver
+pub(crate) struct MountInfo {
+    #[cfg(target_os = "macos")]
+    pub(crate) user: String,
+    share: String,        // e.g. "myserver"
+    pub(crate) port: u16, // localhost port
+    path: String,         // mount point, e.g. /Users/x/mnt/myserver
 }
 
 /// Match only shares mounted with this application's generated username.
+#[cfg(any(test, not(target_os = "macos")))]
 fn parse_mount(line: &str) -> Option<MountInfo> {
-    let (source, rest) = line.strip_prefix("//")?.split_once(" on ")?;
+    let (source, rest) = line.split_once(" on ")?;
     let (path, options) = rest.rsplit_once(" (")?;
     if !path.starts_with('/') || !options.starts_with("smbfs,") {
         return None;
     }
-    let (user, remote) = source.split_once('@')?;
+    parse_source(source, path)
+}
+
+pub(crate) fn parse_source(source: &str, path: &str) -> Option<MountInfo> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let (user, remote) = source.strip_prefix("//")?.split_once('@')?;
     let token = user.trim_end_matches(':').strip_prefix("mounter-")?;
     if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -109,12 +121,23 @@ fn parse_mount(line: &str) -> Option<MountInfo> {
         return None;
     }
     Some(MountInfo {
+        #[cfg(target_os = "macos")]
+        user: user.trim_end_matches(':').to_owned(),
         share: volume.to_owned(),
         port,
         path: path.to_owned(),
     })
 }
 
+#[cfg(target_os = "macos")]
+fn find_smb_mounts() -> Vec<MountInfo> {
+    crate::mac_mount::mounts().unwrap_or_else(|e| {
+        eprintln!("Cannot read mount table: {e}");
+        Vec::new()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn find_smb_mounts() -> Vec<MountInfo> {
     let Ok(output) = Command::new("mount").output() else {
         return vec![];
@@ -125,82 +148,56 @@ fn find_smb_mounts() -> Vec<MountInfo> {
         .collect()
 }
 
-/// Kill the mounter process listening on the given port.
-fn kill_server(port: u16) -> bool {
-    let output = match Command::new("lsof")
-        .args([
-            "-nP",
-            "-t",
-            "-a",
-            "-sTCP:LISTEN",
-            &format!("-iTCP@127.0.0.1:{port}"),
-        ])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return false,
+// Auto-mounted servers monitor their own volume and exit after detach.
+// Never signal a process by port: it may have been reused after a crash.
+
+fn run_unmount(cmd: &mut Command) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let Ok(mut child) = cmd.process_group(0).spawn() else {
+        return false;
     };
-    let pids = String::from_utf8_lossy(&output.stdout);
-    let mut killed = false;
-    for pid_str in pids.split_whitespace() {
-        if let Ok(pid) = pid_str.parse::<u32>() {
-            // Verify it's actually mounter before killing
-            if let Ok(ps) = Command::new("ps")
-                .args(["-p", &pid.to_string(), "-o", "comm="])
-                .output()
-            {
-                let comm = String::from_utf8_lossy(&ps.stdout);
-                if pid > 1
-                    && std::path::Path::new(comm.trim())
-                        .file_name()
-                        .is_some_and(|n| n == "mounter")
-                    && Command::new("kill")
-                        .arg(pid.to_string())
-                        .status()
-                        .is_ok_and(|s| s.success())
-                {
-                    eprintln!("  killed server pid {pid}");
-                    killed = true;
-                }
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < Duration::from_secs(12) => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
         }
     }
-    killed
 }
 
-/// Leave the server running if the OS cannot unmount cleanly.
-fn unmount_one(info: &MountInfo) -> bool {
+pub(crate) fn try_unmount(info: &MountInfo) -> bool {
     eprintln!("Unmounting {} ({})", info.share, info.path);
 
-    // Strategy 1: normal umount
-    if Command::new("umount")
-        .arg(&info.path)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    let umount = if is_macos() { "/sbin/umount" } else { "umount" };
+    if run_unmount(Command::new(umount).arg(&info.path)) {
         eprintln!("  unmounted");
-        if !kill_server(info.port) {
-            eprintln!("  Could not confirm server shutdown on port {}", info.port);
-            return false;
-        }
         return true;
     }
 
-    // Strategy 2: platform-specific
-    if is_macos()
-        && Command::new("diskutil")
-            .args(["unmount", &info.path])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    #[cfg(target_os = "macos")]
     {
-        eprintln!("  unmounted (diskutil)");
-        if !kill_server(info.port) {
-            eprintln!("  Could not confirm server shutdown on port {}", info.port);
+        // Confirm that the same volume is still there before the fallback.
+        let Ok(current) = crate::mac_mount::mounts() else {
             return false;
+        };
+        if !current
+            .iter()
+            .any(|m| m.user == info.user && m.port == info.port && m.path == info.path)
+        {
+            return true;
         }
-        return true;
+        if run_unmount(Command::new("/usr/sbin/diskutil").args(["unmount", &info.path])) {
+            eprintln!("  unmounted (diskutil)");
+            return true;
+        }
     }
 
     eprintln!(
@@ -220,7 +217,7 @@ pub fn cmd_unmount(target: &str) -> i32 {
     if target == "all" {
         let mut failures = 0;
         for m in &mounts {
-            if !unmount_one(m) {
+            if !try_unmount(m) {
                 failures += 1;
             }
         }
@@ -249,7 +246,7 @@ pub fn cmd_unmount(target: &str) -> i32 {
     }
     let mut failures = 0;
     for m in matched {
-        if !unmount_one(m) {
+        if !try_unmount(m) {
             failures += 1;
         }
     }

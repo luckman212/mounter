@@ -46,8 +46,8 @@ impl SmbSession {
         if handle.read_handle.is_none() {
             match self.sftp.open(&handle.path, SSH_FXF_READ, 0) {
                 Ok(h) => handle.read_handle = Some(h),
-                Err(_) => {
-                    self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                Err(e) => {
+                    self.error_response(hdr, Self::sftp_status(e), out);
                     return;
                 }
             }
@@ -81,7 +81,7 @@ impl SmbSession {
                     offset,
                 });
             }
-            Err(_) => self.error_response(hdr, STATUS_ACCESS_DENIED, out),
+            Err(e) => self.error_response(hdr, Self::sftp_status(e), out),
         }
     }
 
@@ -155,8 +155,8 @@ impl SmbSession {
         if handle.write_handle.is_none() {
             match self.sftp.open(&handle.path, SSH_FXF_WRITE, 0) {
                 Ok(h) => handle.write_handle = Some(h),
-                Err(_) => {
-                    self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                Err(e) => {
+                    self.error_response(hdr, Self::sftp_status(e), out);
                     return;
                 }
             }
@@ -180,7 +180,7 @@ impl SmbSession {
                 resp.push(0); // Padding
                 hdr.write_response(STATUS_SUCCESS, &resp, out);
             }
-            Err(_) => self.error_response(hdr, STATUS_ACCESS_DENIED, out),
+            Err(e) => self.error_response(hdr, Self::sftp_status(e), out),
         }
     }
 

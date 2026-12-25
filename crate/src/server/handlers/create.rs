@@ -195,7 +195,7 @@ impl SmbSession {
                                         Err(s) => self.error_response(hdr, s, out),
                                     }
                                 }
-                                Err(_) => self.error_response(hdr, STATUS_ACCESS_DENIED, out),
+                                Err(e) => self.error_response(hdr, Self::sftp_status(e), out),
                             }
                         }
                     }
@@ -223,8 +223,8 @@ impl SmbSession {
                                 return;
                             }
                         }
-                        Err(_) => {
-                            self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                        Err(e) => {
+                            self.error_response(hdr, Self::sftp_status(e), out);
                             return;
                         }
                     }
@@ -255,8 +255,8 @@ impl SmbSession {
                             return;
                         }
                     }
-                    Err(_) => {
-                        self.error_response(hdr, STATUS_ACCESS_DENIED, out);
+                    Err(e) => {
+                        self.error_response(hdr, Self::sftp_status(e), out);
                         return;
                     }
                 }

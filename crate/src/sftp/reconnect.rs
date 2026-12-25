@@ -2,7 +2,9 @@
 
 use super::session::SftpSession;
 use super::types::{DirEntry, FileAttr, SftpError, SftpResult};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, atomic::Ordering};
+use std::thread;
+use std::time::Duration;
 
 /// A server may recycle the same byte string on the next SSH connection.
 pub struct RemoteHandle {
@@ -18,6 +20,8 @@ impl RemoteHandle {
 
 pub struct ReconnectingSftp {
     session: Mutex<Option<Arc<SftpSession>>>,
+    recovery: OnceLock<thread::Thread>,
+    ready: Condvar,
     pub(crate) change_epoch: std::sync::atomic::AtomicU64,
     pub(super) scans: super::watch::Scanner,
     #[cfg(test)]
@@ -56,6 +60,8 @@ impl ReconnectingSftp {
     #[cfg(test)]
     pub fn dummy() -> Self {
         ReconnectingSftp {
+            recovery: Default::default(),
+            ready: Default::default(),
             change_epoch: Default::default(),
             scans: Default::default(),
             #[cfg(test)]
@@ -88,6 +94,8 @@ impl ReconnectingSftp {
     ) -> SftpResult<Self> {
         let session = SftpSession::connect(host, port, user, identity, accept_new_host_key)?;
         Ok(ReconnectingSftp {
+            recovery: Default::default(),
+            ready: Default::default(),
             change_epoch: Default::default(),
             scans: Default::default(),
             #[cfg(test)]
@@ -118,8 +126,84 @@ impl ReconnectingSftp {
         Ok(cmd)
     }
 
-    // Serialize session replacement with requests. Only repeat operations
-    // that are safe when the previous reply was lost.
+    /// Start after initial SSH validation. No network I/O is performed under
+    /// the session lock during reconnects. Weak ownership lets idle mounts exit.
+    pub fn start_recovery(self: &Arc<Self>) -> std::io::Result<()> {
+        let weak = Arc::downgrade(self);
+        let worker = thread::Builder::new()
+            .name("sftp-recovery".into())
+            .spawn(move || {
+                let mut delay = Duration::from_secs(1);
+                loop {
+                    let Some(client) = weak.upgrade() else {
+                        break;
+                    };
+                    let wait = match client.recover() {
+                        Ok(()) => {
+                            delay = Duration::from_secs(1);
+                            delay
+                        }
+                        Err(err) => {
+                            log::warn!("SSH unavailable: {err}. Retrying in {}s", delay.as_secs());
+                            let wait = delay;
+                            delay = (delay * 2).min(Duration::from_secs(8));
+                            wait
+                        }
+                    };
+                    drop(client);
+                    thread::park_timeout(wait);
+                }
+            })?;
+        self.recovery
+            .set(worker.thread().clone())
+            .map_err(|_| std::io::Error::other("recovery already started"))
+    }
+
+    fn recover(&self) -> SftpResult<()> {
+        {
+            let Ok(mut current) = self.session.try_lock() else {
+                return Ok(());
+            };
+            if let Some(session) = current.as_ref() {
+                if !session.exited() {
+                    return Ok(());
+                }
+                *current = None;
+                self.change_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        log::info!("Reconnecting to {}", self.host);
+        let replacement = self.connect_again()?;
+        let mut current = self.session.lock().map_err(|_| SftpError::Disconnected)?;
+        *current = Some(Arc::new(replacement));
+        self.change_epoch.fetch_add(1, Ordering::Relaxed);
+        self.ready.notify_all();
+        log::info!("SFTP connection restored");
+        Ok(())
+    }
+
+    fn connect_again(&self) -> SftpResult<SftpSession> {
+        #[cfg(test)]
+        if let Some(exe) = &self.local_exe {
+            return SftpSession::start(std::process::Command::new(exe));
+        }
+        SftpSession::connect(
+            &self.host,
+            self.port,
+            self.user.as_deref(),
+            self.identity.as_deref(),
+            self.accept_new_host_key,
+        )
+    }
+
+    fn disconnected(&self, current: &mut Option<Arc<SftpSession>>) {
+        *current = None;
+        self.change_epoch.fetch_add(1, Ordering::Relaxed);
+        if let Some(worker) = self.recovery.get() {
+            worker.unpark();
+        }
+    }
+
     fn run<T>(
         &self,
         retry: bool,
@@ -128,24 +212,26 @@ impl ReconnectingSftp {
         let mut guard = self.session.lock().map_err(|_| SftpError::Disconnected)?;
         let mut retry = retry;
         loop {
-            if guard.is_none() {
-                log::info!("Reconnecting to {}", self.host);
-                *guard = Some(Arc::new(SftpSession::connect(
-                    &self.host,
-                    self.port,
-                    self.user.as_deref(),
-                    self.identity.as_deref(),
-                    self.accept_new_host_key,
-                )?));
+            // Once offline, fail subsequent Finder requests immediately.
+            // Never queue an SSH handshake per file in a directory.
+            if guard.is_none() && self.recovery.get().is_none() {
+                *guard = Some(Arc::new(self.connect_again()?));
             }
-            let result = op(guard.as_ref().unwrap());
+            let session = guard.as_ref().ok_or(SftpError::Disconnected)?;
+            let result = op(session);
             if matches!(
                 result,
                 Err(SftpError::Disconnected | SftpError::Protocol(_) | SftpError::Io(_))
             ) {
-                *guard = None;
+                self.disconnected(&mut guard);
                 if retry {
                     retry = false;
+                    if self.recovery.get().is_some() {
+                        (guard, _) = self
+                            .ready
+                            .wait_timeout_while(guard, Duration::from_millis(750), |g| g.is_none())
+                            .map_err(|_| SftpError::Disconnected)?;
+                    }
                     continue;
                 }
             }
@@ -207,7 +293,7 @@ impl ReconnectingSftp {
             result,
             Err(SftpError::Disconnected | SftpError::Protocol(_) | SftpError::Io(_))
         ) {
-            *guard = None;
+            self.disconnected(&mut guard);
         }
         result
     }
@@ -289,4 +375,65 @@ impl ReconnectingSftp {
         entered.send(()).unwrap();
         let _ = done.recv_timeout(std::time::Duration::from_secs(5));
     }
+}
+
+#[test]
+#[ignore = "requires a local OpenSSH sftp-server executable"]
+fn local_openssh_recovers_after_idle_child_exit() {
+    let exe = [
+        "/usr/libexec/sftp-server",
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).is_file())
+    .unwrap();
+    let client = Arc::new(ReconnectingSftp::local_server(exe));
+    let root = client.realpath(".").unwrap();
+    client.start_recovery().unwrap();
+    for _ in 0..3 {
+        let before = client.change_epoch.load(Ordering::Relaxed);
+        {
+            let guard = client.session.lock().unwrap();
+            let mut child = guard.as_ref().unwrap()._child.lock().unwrap();
+            child.as_mut().unwrap().kill().unwrap();
+            child.as_mut().unwrap().wait().unwrap();
+        }
+        let start = std::time::Instant::now();
+        while client.change_epoch.load(Ordering::Relaxed) < before + 2 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(client.realpath(".").unwrap(), root);
+    }
+}
+
+#[test]
+fn offline_requests_do_not_start_per_file_reconnects() {
+    let mut backend = ReconnectingSftp::dummy();
+    backend.local_exe = Some("/nonexistent/mounter-sftp-test".into());
+    let client = Arc::new(backend);
+    *client.session.lock().unwrap() = None;
+    client.start_recovery().unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        assert!(matches!(
+            client.lstat("/test"),
+            Err(SftpError::Disconnected)
+        ));
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn uncertain_mutation_is_never_replayed() {
+    let client = ReconnectingSftp::dummy();
+    let calls = std::cell::Cell::new(0);
+    let result: SftpResult<()> = client.run(false, |_| {
+        calls.set(calls.get() + 1);
+        Err(SftpError::Disconnected)
+    });
+    assert!(result.is_err());
+    assert_eq!(calls.get(), 1);
+    assert!(client.session.lock().unwrap().is_none());
 }
