@@ -66,6 +66,12 @@ on this mount. The server must allow a second SFTP session. The polling
 connection closes after 15 seconds without scan requests. To turn this off,
 unmount and remount with `--no-notify`.
 
+On macOS, the bridge expands Finder's nonrecursive `0x147` watch to
+`0x15f` so changes in size or last-write time also trigger a modified-file
+notification. This applies to any local client using that exact filter.
+Use `RUST_LOG=info,mounter::server::notify=debug` with `--foreground` to
+see requested and effective filters, detected size changes and completions.
+
 While a client has an outstanding watch, the bridge compares directory
 listings about two seconds after each completed scan. A busy server or
 several watched directories can increase that delay. The bridge sends a

@@ -880,7 +880,13 @@ fn local_openssh_empty_file_then_external_write() {
     let path = dir.0.join("test.foo");
     let listing = directory_query(&mut s, fid, "*", 1);
     assert_eq!(read_u32_le(&listing, 12), STATUS_NO_MORE_FILES);
-    let first = watch_frame(&s, fid, 1, 0x1f, 4096);
+    // macOS Finder requested this exact filter and buffer for both watches.
+    let filter = if cfg!(target_os = "macos") {
+        0x147
+    } else {
+        0x1f
+    };
+    let first = watch_frame(&s, fid, 1, filter, 65536);
     assert_eq!(read_u32_le(&s.handle_message(&first), 12), STATUS_PENDING);
     std::fs::write(&path, b"").unwrap();
     await_change(&mut s, 1);
@@ -893,11 +899,11 @@ fn local_openssh_empty_file_then_external_write() {
     close[8..16].copy_from_slice(&s.last_create_handle.to_le_bytes());
     assert_eq!(status(&mut s, SMB2_CLOSE, &close), STATUS_SUCCESS);
     s.dir_cache.invalidate(&s.root_path);
-    let second = watch_frame(&s, fid, 2, 0x1f, 4096);
+    let second = watch_frame(&s, fid, 2, filter, 65536);
     assert_eq!(read_u32_le(&s.handle_message(&second), 12), STATUS_PENDING);
     std::fs::write(&path, b"1234\n").unwrap();
     await_change(&mut s, 3);
-    let updated = directory_query(&mut s, fid, "test.foo", 2);
+    let updated = directory_query(&mut s, fid, "test.foo", 3);
     assert_eq!(read_u32_le(&updated, 12), STATUS_SUCCESS);
     assert_eq!(
         read_u64_le(&updated, 76 + 40),

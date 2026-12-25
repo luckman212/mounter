@@ -8,6 +8,21 @@ use crate::sftp::{
 use crate::smb2::*;
 use std::time::{Duration, Instant};
 
+const CHANGE_SIZE: u32 = 0x08;
+const CHANGE_LAST_WRITE: u32 = 0x10;
+const FINDER_FILTER: u32 = 0x147;
+
+// Finder watches names, attributes, creation and security, but omits size
+// and last-write. Without a completion it may never re-query a changed file.
+// Limit this compatibility behavior to the observed local macOS watch.
+fn effective_filter(requested: u32, recursive: bool, macos: bool) -> u32 {
+    if macos && !recursive && requested == FINDER_FILTER {
+        requested | CHANGE_SIZE | CHANGE_LAST_WRITE
+    } else {
+        requested & 0x17f
+    }
+}
+
 const POLL: Duration = Duration::from_secs(2);
 const MAX_WATCHES: usize = 64;
 const MAX_GROUPS: usize = 16;
@@ -115,10 +130,10 @@ fn diff<'a>(old: &'a Snapshot, new: &'a Snapshot) -> Vec<Event<'a>> {
         let mut mask = 0;
         if a.size != b.size {
             log::debug!("watch size name={name:?} {} -> {}", a.size, b.size);
-            mask |= 8 | 16;
+            mask |= CHANGE_SIZE | CHANGE_LAST_WRITE;
         }
         if a.mtime != b.mtime {
-            mask |= 16;
+            mask |= CHANGE_LAST_WRITE;
         }
         if a.atime != b.atime {
             mask |= 32;
@@ -278,15 +293,16 @@ impl SmbSession {
             }
         };
         state.next = state.next.wrapping_add(1).max(1);
+        let requested = read_u32_le(body, 24);
         let request = Watch {
             header: h.clone(),
             id: state.next,
             fid,
-            filter: read_u32_le(body, 24) & 0x17f,
+            filter: effective_filter(requested, recursive, cfg!(target_os = "macos")),
             limit: (read_u32_le(body, 4) as usize).min(65536),
         };
         log::debug!(
-            "watch start fid={fid} async={} filter={:#x} recursive={recursive} limit={} baseline={}",
+            "watch start fid={fid} async={} filter={requested:#x} effective={:#x} recursive={recursive} limit={} baseline={}",
             request.id,
             request.filter,
             request.limit,
@@ -434,6 +450,23 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finder_compatibility_is_specific_to_the_observed_watch() {
+        assert_eq!(effective_filter(0x147, false, true), 0x15f);
+        assert_eq!(effective_filter(0x147, true, true), 0x147);
+        assert_eq!(effective_filter(0x147, false, false), 0x147);
+        for filter in [0, 1, 2, 4, 8, 16, 0x1f, 0x47, 0x107] {
+            assert_eq!(effective_filter(filter, false, true), filter);
+        }
+        let old = Snapshot::from([("test2.foo".into(), FileAttr::default())]);
+        let mut new = old.clone();
+        new.get_mut("test2.foo").unwrap().mtime = 1;
+        let events = diff(&old, &new);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, 3);
+        assert_ne!(events[0].mask & effective_filter(0x147, false, true), 0);
+    }
+
     #[test]
     fn filters_and_multi_record_alignment() {
         let attr = FileAttr::default();
