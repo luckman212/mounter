@@ -10,16 +10,20 @@ use std::time::{Duration, Instant};
 
 const CHANGE_SIZE: u32 = 0x08;
 const CHANGE_LAST_WRITE: u32 = 0x10;
+const SUPPORTED_FILTER: u32 = 0x17f;
 const FINDER_FILTER: u32 = 0x147;
 
 // Finder watches names, attributes, creation and security, but omits size
 // and last-write. Without a completion it may never re-query a changed file.
 // Limit this compatibility behavior to the observed local macOS watch.
 fn effective_filter(requested: u32, recursive: bool, macos: bool) -> u32 {
-    if macos && !recursive && requested == FINDER_FILTER {
-        requested | CHANGE_SIZE | CHANGE_LAST_WRITE
+    // Finder also requests stream changes (0xd47). Compare only bits
+    // that the SFTP snapshot can represent, just as we do for delivery.
+    let supported = requested & SUPPORTED_FILTER;
+    if macos && !recursive && supported == FINDER_FILTER {
+        supported | CHANGE_SIZE | CHANGE_LAST_WRITE
     } else {
-        requested & 0x17f
+        supported
     }
 }
 
@@ -452,9 +456,13 @@ mod tests {
     use super::*;
     #[test]
     fn finder_compatibility_is_specific_to_the_observed_watch() {
-        assert_eq!(effective_filter(0x147, false, true), 0x15f);
-        assert_eq!(effective_filter(0x147, true, true), 0x147);
-        assert_eq!(effective_filter(0x147, false, false), 0x147);
+        for requested in [0x147, 0x547, 0x947, 0xd47] {
+            assert_eq!(effective_filter(requested, false, true), 0x15f);
+            assert_eq!(effective_filter(requested, true, true), 0x147);
+            assert_eq!(effective_filter(requested, false, false), 0x147);
+        }
+        assert_eq!(effective_filter(0xc00, false, true), 0);
+        assert_eq!(effective_filter(0xc03, false, true), 3);
         for filter in [0, 1, 2, 4, 8, 16, 0x1f, 0x47, 0x107] {
             assert_eq!(effective_filter(filter, false, true), filter);
         }

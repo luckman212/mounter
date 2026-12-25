@@ -880,9 +880,9 @@ fn local_openssh_empty_file_then_external_write() {
     let path = dir.0.join("test.foo");
     let listing = directory_query(&mut s, fid, "*", 1);
     assert_eq!(read_u32_le(&listing, 12), STATUS_NO_MORE_FILES);
-    // macOS Finder requested this exact filter and buffer for both watches.
+    // Use the raw macOS request, including stream bits omitted from older logs.
     let filter = if cfg!(target_os = "macos") {
-        0x147
+        0xd47
     } else {
         0x1f
     };
@@ -916,6 +916,25 @@ fn local_openssh_empty_file_then_external_write() {
     read[4] = 16;
     read[16..24].copy_from_slice(&s.last_create_handle.to_le_bytes());
     assert_eq!(&request(&mut s, SMB2_READ, &read)[84..], b"1234\n");
+    // Re-arm the one-shot watch and append while the read handle is open.
+    let third = watch_frame(&s, fid, 3, filter, 65536);
+    assert_eq!(read_u32_le(&s.handle_message(&third), 12), STATUS_PENDING);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"567890123456789\n")
+        .unwrap();
+    await_change(&mut s, 3);
+    let appended = directory_query(&mut s, fid, "test.foo", 3);
+    assert_eq!(read_u32_le(&appended, 12), STATUS_SUCCESS);
+    assert_eq!(read_u64_le(&appended, 76 + 40), 21);
+    read[4] = 32;
+    assert_eq!(
+        &request(&mut s, SMB2_READ, &read)[84..],
+        b"1234\n567890123456789\n"
+    );
 }
 
 #[test]

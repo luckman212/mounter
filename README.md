@@ -66,9 +66,11 @@ on this mount. The server must allow a second SFTP session. The polling
 connection closes after 15 seconds without scan requests. To turn this off,
 unmount and remount with `--no-notify`.
 
-On macOS, the bridge expands Finder's nonrecursive `0x147` watch to
-`0x15f` so changes in size or last-write time also trigger a modified-file
-notification. This applies to any local client using that exact filter.
+On macOS, the bridge strips unsupported notification bits before matching
+nonrecursive watches. Finder's `0xd47` request becomes `0x147` after removing
+stream flags. The bridge expands this mask to `0x15f` so size and last-write
+changes also trigger a modified-file notification. This applies to any local
+client whose supported flags match `0x147`.
 Use `RUST_LOG=info,mounter::server::notify=debug` with `--foreground` to
 see requested and effective filters, detected size changes and completions.
 
